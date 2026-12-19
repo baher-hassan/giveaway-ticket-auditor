@@ -89,7 +89,7 @@ try {
         throw "SCP upload failed."
     }
 
-    $FinalizeCmd = "chmod 600 $RemoteTmpFile && (if [ `"`$(id -u)`" -eq 0 ]; then chown 1000:1000 $RemoteTmpFile; fi) && mv -f $RemoteTmpFile $RemoteFinalFile"
+    $FinalizeCmd = "chmod 600 $RemoteTmpFile && (if [ `"`$(id -u)`" -eq 0 ]; then chown `"`$(stat -c '%u:%g' $RemoteDir)`" $RemoteTmpFile; fi) && mv -f $RemoteTmpFile $RemoteFinalFile"
     & ssh @SshArgs $VpsHost $FinalizeCmd
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to finalize remote auth file permissions/rename."

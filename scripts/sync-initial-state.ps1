@@ -112,7 +112,7 @@ if ($ReportFiles) {
 }
 
 Write-Host "[5/5] Locking down permissions on VPS..." -ForegroundColor Cyan
-$PermCmd = "chmod 600 $RemoteDir/.env 2>/dev/null || true; chmod 600 $RemoteDir/secrets/tickettool-auth.json 2>/dev/null || true; if [ `"`$(id -u)`" -eq 0 ]; then chown -R 1000:1000 $RemoteDir/data $RemoteDir/audits $RemoteDir/reports $RemoteDir/secrets $RemoteDir/backups; fi"
+$PermCmd = "chmod 600 $RemoteDir/.env 2>/dev/null || true; chmod 600 $RemoteDir/secrets/tickettool-auth.json 2>/dev/null || true; if [ `"`$(id -u)`" -eq 0 ]; then chown -R `"`$(stat -c '%u:%g' $RemoteDir)`" $RemoteDir/data $RemoteDir/audits $RemoteDir/reports $RemoteDir/secrets $RemoteDir/backups; fi"
 & ssh @SshArgs $VpsHost $PermCmd
 if ($LASTEXITCODE -ne 0) {
     throw "Failed setting remote permissions."

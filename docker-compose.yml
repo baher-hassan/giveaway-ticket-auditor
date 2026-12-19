@@ -4,6 +4,8 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: giveaway-ticket-auditor
+    # Match host user UID/GID (Oracle Cloud Ubuntu uses 1001:1001; set APP_UID/APP_GID in .env if different)
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
     restart: unless-stopped
     init: true
     shm_size: "128mb"
@@ -11,6 +13,7 @@ services:
     env_file:
       - .env
     environment:
+      - HOME=/tmp
       - PLAYWRIGHT_HEADLESS=true
       - BROWSER_CLOSE_AFTER_AUDIT=true
       - BROWSER_IDLE_TIMEOUT_SECONDS=120
