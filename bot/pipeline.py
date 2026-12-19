@@ -276,71 +276,50 @@ class AuditPipeline:
         """Execute a complete audit for one ticket URL or local HTML transcript."""
         t0 = time.monotonic()
 
-        # 1. Fetch HTML + proof images (0 AI tokens)
-        fetched: FetchedTranscript
-        if html_path is not None and html_path.exists():
-            fetched = await self.fetcher.fetch_from_html_file(html_path, url)
-        else:
-            fetched = await self.fetcher.fetch_from_tickettool(url)
+        try:
+            # 1. Fetch HTML + proof images (0 AI tokens)
+            fetched: FetchedTranscript
+            if html_path is not None and html_path.exists():
+                fetched = await self.fetcher.fetch_from_html_file(html_path, url)
+            else:
+                fetched = await self.fetcher.fetch_from_tickettool(url)
 
-        # 2. Parse HTML deterministically + resize proof images (0 AI tokens)
-        parsed = parse_transcript(fetched)
-        if not parsed.messages:
-            raise ValueError(
-                f"Parsed 0 messages from transcript {parsed.channel_id}. "
-                "Ticket Tool HTML layout may have changed or page did not finish rendering."
-            )
+            # 2. Parse HTML deterministically + resize proof images (0 AI tokens)
+            parsed = parse_transcript(fetched)
+            if not parsed.messages:
+                raise ValueError(
+                    f"Parsed 0 messages from transcript {parsed.channel_id}. "
+                    "Ticket Tool HTML layout may have changed or page did not finish rendering."
+                )
 
-        # 3. Single compact multimodal Gemini Flash call
-        llm_res: LLMCallResult = await self.llm.analyze_transcript(parsed)
-        extraction = llm_res.extraction
+            # 3. Single compact multimodal Gemini Flash call
+            llm_res: LLMCallResult = await self.llm.analyze_transcript(parsed)
+            extraction = llm_res.extraction
 
-        # 4. Resolve Adopt Me Shark values + FR Frost Dragon baseline via cache/Playwright
-        resolved_cache: dict[str, dict[str, Any]] = {}
-        if extraction.form_details.item_category in {"ADOPT_ME", "MIXED"}:
-            adopt_items = [
-                {
-                    "name": item.name,
-                    "variant": item.variant,
-                    "potions": item.potions,
-                }
-                for wp in extraction.per_winner_payouts
-                for item in wp.items
-                if item.name.strip()
-            ]
-            resolved_cache = await self.elvebredd.resolve_items(
-                adopt_items, include_frost_baseline=True
-            )
-
-        # 5. Assemble deterministic audit record via scripts/audit_tools.py
-        compact_payload = _build_compact_payload(
-            parsed=parsed,
-            extraction=extraction,
-            config=self.config,
-            resolved_cache=resolved_cache,
-        )
-        build_res = audit_tools.build_and_record(
-            compact_payload,
-            audits_dir=self.config.audits_dir,
-            index_file=self.config.audit_index_path,
-            cache_file=self.config.elvebredd_cache_path,
-        )
-
-        # 6. If >24h ticket triggers Value Updates fluctuation check, inspect & re-record note
-        if build_res.get("needs_value_updates_check"):
-            item_names = list(
-                dict.fromkeys(
-                    item.name
+            # 4. Resolve Adopt Me Shark values + FR Frost Dragon baseline via cache/Playwright
+            resolved_cache: dict[str, dict[str, Any]] = {}
+            if extraction.form_details.item_category in {"ADOPT_ME", "MIXED"}:
+                adopt_items = [
+                    {
+                        "name": item.name,
+                        "variant": item.variant,
+                        "potions": item.potions,
+                    }
                     for wp in extraction.per_winner_payouts
                     for item in wp.items
                     if item.name.strip()
+                ]
+                resolved_cache = await self.elvebredd.resolve_items(
+                    adopt_items, include_frost_baseline=True
                 )
+
+            # 5. Assemble deterministic audit record via scripts/audit_tools.py
+            compact_payload = _build_compact_payload(
+                parsed=parsed,
+                extraction=extraction,
+                config=self.config,
+                resolved_cache=resolved_cache,
             )
-            vu_info = await self.elvebredd.check_value_updates_history(item_names)
-            compact_payload["value_updates_check"] = {
-                "checked": bool(vu_info.get("checked")),
-                "historical_notes": vu_info.get("historical_notes"),
-            }
             build_res = audit_tools.build_and_record(
                 compact_payload,
                 audits_dir=self.config.audits_dir,
@@ -348,28 +327,55 @@ class AuditPipeline:
                 cache_file=self.config.elvebredd_cache_path,
             )
 
-        json_path = Path(build_res["audit_file"])
-        record = json.loads(json_path.read_text(encoding="utf-8"))
-        latency_ms = int((time.monotonic() - t0) * 1000)
+            # 6. If >24h ticket triggers Value Updates fluctuation check, inspect & re-record note
+            if build_res.get("needs_value_updates_check"):
+                item_names = list(
+                    dict.fromkeys(
+                        item.name
+                        for wp in extraction.per_winner_payouts
+                        for item in wp.items
+                        if item.name.strip()
+                    )
+                )
+                vu_info = await self.elvebredd.check_value_updates_history(item_names)
+                compact_payload["value_updates_check"] = {
+                    "checked": bool(vu_info.get("checked")),
+                    "historical_notes": vu_info.get("historical_notes"),
+                }
+                build_res = audit_tools.build_and_record(
+                    compact_payload,
+                    audits_dir=self.config.audits_dir,
+                    index_file=self.config.audit_index_path,
+                    cache_file=self.config.elvebredd_cache_path,
+                )
 
-        # 7. Persist metrics & index row into SQLite WAL
-        self.store.record_audit_result(
-            record=record,
-            json_path=json_path,
-            tokens_in=llm_res.tokens_in,
-            tokens_out=llm_res.tokens_out,
-            latency_ms=latency_ms,
-            model_used=llm_res.model_used,
-        )
+            json_path = Path(build_res["audit_file"])
+            record = json.loads(json_path.read_text(encoding="utf-8"))
+            latency_ms = int((time.monotonic() - t0) * 1000)
 
-        return AuditRunResult(
-            channel_id=str(record["ticket"]["channel_id"]),
-            record=record,
-            json_path=json_path,
-            tokens_in=llm_res.tokens_in,
-            tokens_out=llm_res.tokens_out,
-            latency_ms=latency_ms,
-            model_used=llm_res.model_used,
-            escalated=llm_res.escalated,
-            math_result=build_res,
-        )
+            # 7. Persist metrics & index row into SQLite WAL
+            self.store.record_audit_result(
+                record=record,
+                json_path=json_path,
+                tokens_in=llm_res.tokens_in,
+                tokens_out=llm_res.tokens_out,
+                latency_ms=latency_ms,
+                model_used=llm_res.model_used,
+            )
+
+            return AuditRunResult(
+                channel_id=str(record["ticket"]["channel_id"]),
+                record=record,
+                json_path=json_path,
+                tokens_in=llm_res.tokens_in,
+                tokens_out=llm_res.tokens_out,
+                latency_ms=latency_ms,
+                model_used=llm_res.model_used,
+                escalated=llm_res.escalated,
+                math_result=build_res,
+            )
+        finally:
+            if self.config.browser_close_after_audit:
+                bm = getattr(self.fetcher, "browser_manager", None)
+                if bm is not None:
+                    await bm.close()

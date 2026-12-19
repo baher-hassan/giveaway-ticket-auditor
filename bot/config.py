@@ -74,6 +74,7 @@ class BotConfig:
     local_timezone_offset_hours: float | None
     log_level: str
     browser_idle_timeout_seconds: int = 900
+    browser_close_after_audit: bool = False
     playwright_timezone_id: str | None = None
     backup_retention_days: int = 7
     cookie_expiry_warn_hours: float = 48.0
@@ -168,6 +169,9 @@ def load_config(
         log_level=(os.getenv("LOG_LEVEL") or "INFO").strip().upper(),
         browser_idle_timeout_seconds=max(
             0, _parse_int(os.getenv("BROWSER_IDLE_TIMEOUT_SECONDS"), 900)
+        ),
+        browser_close_after_audit=_parse_bool(
+            os.getenv("BROWSER_CLOSE_AFTER_AUDIT"), False
         ),
         playwright_timezone_id=tz_id_raw or None,
         backup_retention_days=max(

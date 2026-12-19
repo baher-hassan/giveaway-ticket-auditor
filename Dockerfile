@@ -1,4 +1,4 @@
-# Multi-arch (linux/amd64 & linux/arm64) production image for Giveaway Ticket Auditor
+# Production x86_64 / arm64 image tuned for 1 GB RAM VPS (Oracle VM.Standard.E2.1.Micro)
 FROM python:3.13-slim-bookworm
 
 ARG UID=1000
@@ -12,16 +12,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install timezone data & certs, Python deps, and Playwright Chromium with OS dependencies
+# Install timezone data, certs, and libatomic1 (required by Playwright 1.66+ bundled Node driver)
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
+        libatomic1 \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
 
+# Install Python dependencies in a dedicated cached layer with --no-cache-dir
 COPY requirements.txt /app/requirements.txt
-RUN pip install --upgrade pip \
-    && pip install -r /app/requirements.txt \
-    && playwright install --with-deps chromium \
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r /app/requirements.txt
+
+# Install Chromium + OS dependencies for Playwright
+RUN playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 

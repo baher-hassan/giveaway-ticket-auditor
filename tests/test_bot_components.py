@@ -703,9 +703,74 @@ class TestHostingReadiness(unittest.TestCase):
                 self.assertTrue(closed_flags["browser"])
                 self.assertTrue(closed_flags["pw"])
 
+                # Strict concurrency=1: Ticket Tool and Elvebredd share one operation lock
+                self.assertIs(
+                    await mgr.acquire_tickettool_slot(),
+                    await mgr.acquire_elvebredd_slot(),
+                )
+
                 # Disconnected browser reports not alive
                 mgr._browser = FakeBrowser(connected=False)
                 self.assertFalse(mgr._browser_is_alive())
+
+        asyncio.run(_run())
+
+    def test_pipeline_closes_browser_after_audit_when_configured(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = BotConfig(
+                    project_root=root,
+                    discord_bot_token="t",
+                    private_guild_id=1,
+                    audit_log_channel_id=2,
+                    queue_channel_id=3,
+                    allowed_user_ids=frozenset({42}),
+                    gemini_api_key="k",
+                    gemini_model="gemini-2.5-flash",
+                    gemini_rpm_limit=10,
+                    gemini_rpd_limit=250,
+                    gemini_escalation_model=None,
+                    enable_context_cache=False,
+                    tickettool_auth_state=root / "secrets" / "tickettool-auth.json",
+                    playwright_headless=True,
+                    tickettool_cooldown_seconds=0.0,
+                    elvebredd_cooldown_seconds=0.0,
+                    sqlite_db_path=root / "data" / "auditor.db",
+                    local_timezone_offset_hours=0.0,
+                    log_level="WARNING",
+                    browser_close_after_audit=True,
+                )
+                store = AuditStore(
+                    db_path=cfg.sqlite_db_path,
+                    audit_index_path=cfg.audit_index_path,
+                    elvebredd_cache_path=cfg.elvebredd_cache_path,
+                )
+                store.initialize()
+
+                close_calls = 0
+
+                class SpyBrowserManager:
+                    async def close(self) -> None:
+                        nonlocal close_calls
+                        close_calls += 1
+
+                class FailingFetcher:
+                    browser_manager = SpyBrowserManager()
+
+                    async def fetch_from_tickettool(self, url: str) -> FetchedTranscript:
+                        raise RuntimeError("simulated fetch error")
+
+                pipeline = AuditPipeline(
+                    config=cfg,
+                    store=store,
+                    fetcher=FailingFetcher(),  # type: ignore[arg-type]
+                    elvebredd=SimpleNamespace(),  # type: ignore[arg-type]
+                    llm=SimpleNamespace(),  # type: ignore[arg-type]
+                )
+                with self.assertRaises(RuntimeError):
+                    await pipeline.run_ticket(url=SAMPLE_URL)
+                self.assertEqual(close_calls, 1)
 
         asyncio.run(_run())
 

@@ -6,12 +6,14 @@ services:
     container_name: giveaway-ticket-auditor
     restart: unless-stopped
     init: true
-    shm_size: "512mb"
+    shm_size: "128mb"
     stop_grace_period: 30s
     env_file:
       - .env
     environment:
       - PLAYWRIGHT_HEADLESS=true
+      - BROWSER_CLOSE_AFTER_AUDIT=true
+      - BROWSER_IDLE_TIMEOUT_SECONDS=120
       - TZ=UTC
       - PLAYWRIGHT_TIMEZONE_ID=UTC
       - LOCAL_TIMEZONE_OFFSET_HOURS=0

@@ -39,8 +39,10 @@ class BrowserManager:
         self._elvebredd_context: Any = None
 
         self._init_lock = asyncio.Lock()
-        self._tickettool_lock = asyncio.Lock()
-        self._elvebredd_lock = asyncio.Lock()
+        # Single shared Playwright operation lock enforces strict concurrency=1 across all scrapes
+        self._browser_op_lock = asyncio.Lock()
+        self._tickettool_lock = self._browser_op_lock
+        self._elvebredd_lock = self._browser_op_lock
         self._last_tickettool_ts: float = 0.0
         self._last_elvebredd_ts: float = 0.0
         self._last_activity_ts: float = 0.0
@@ -77,6 +79,10 @@ class BrowserManager:
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-default-apps",
+                    "--no-first-run",
                 ],
             )
             self._last_activity_ts = time.monotonic()
@@ -153,7 +159,7 @@ class BrowserManager:
         return self._elvebredd_context
 
     async def acquire_tickettool_slot(self) -> asyncio.Lock:
-        return self._tickettool_lock
+        return self._browser_op_lock
 
     async def wait_tickettool_cooldown(self) -> None:
         now = time.monotonic()
@@ -164,7 +170,7 @@ class BrowserManager:
         self._last_tickettool_ts = time.monotonic()
 
     async def acquire_elvebredd_slot(self) -> asyncio.Lock:
-        return self._elvebredd_lock
+        return self._browser_op_lock
 
     async def wait_elvebredd_cooldown(self) -> None:
         now = time.monotonic()
@@ -179,7 +185,7 @@ class BrowserManager:
         timeout = self.config.browser_idle_timeout_seconds
         if timeout <= 0 or self._browser is None:
             return False
-        if self._tickettool_lock.locked() or self._elvebredd_lock.locked():
+        if self._browser_op_lock.locked():
             return False
 
         ref_now = time.monotonic() if now is None else now
@@ -189,7 +195,7 @@ class BrowserManager:
         async with self._init_lock:
             if self._browser is None:
                 return False
-            if self._tickettool_lock.locked() or self._elvebredd_lock.locked():
+            if self._browser_op_lock.locked():
                 return False
             ref_now = time.monotonic() if now is None else now
             if self._last_activity_ts > 0 and (ref_now - self._last_activity_ts) < timeout:

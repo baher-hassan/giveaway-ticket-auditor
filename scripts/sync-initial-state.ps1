@@ -8,14 +8,13 @@
     `audits/*.json`, and `reports/*.md` via SCP.
 
 .EXAMPLE
-    .\scripts\sync-initial-state.ps1 -VpsHost ubuntu@203.0.113.10
+    .\scripts\sync-initial-state.ps1
 .EXAMPLE
-    .\scripts\sync-initial-state.ps1 -VpsHost ubuntu@203.0.113.10 -KeyPath ~\.ssh\oracle_key -RemoteDir /opt/giveaway-ticket-auditor
+    .\scripts\sync-initial-state.ps1 -VpsHost ubuntu@79.72.15.228 -SkipEnv -SkipAuth
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$VpsHost,
+    [string]$VpsHost = "ubuntu@79.72.15.228",
 
     [string]$RemoteDir = "~/giveaway-ticket-auditor",
 

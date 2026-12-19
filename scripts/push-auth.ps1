@@ -10,14 +10,13 @@
     resumes any `auth_blocked` jobs.
 
 .EXAMPLE
-    .\scripts\push-auth.ps1 -VpsHost ubuntu@203.0.113.10
+    .\scripts\push-auth.ps1
 .EXAMPLE
-    .\scripts\push-auth.ps1 -VpsHost ubuntu@203.0.113.10 -KeyPath ~\.ssh\oracle_key -SkipLogin
+    .\scripts\push-auth.ps1 -VpsHost ubuntu@79.72.15.228 -SkipLogin
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$VpsHost,
+    [string]$VpsHost = "ubuntu@79.72.15.228",
 
     [string]$RemoteDir = "~/giveaway-ticket-auditor",
 
