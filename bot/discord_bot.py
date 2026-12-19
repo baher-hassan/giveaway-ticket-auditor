@@ -199,6 +199,7 @@ class TicketAuditorBot(discord.Client):
                 token=config.price_bridge_token,
                 on_prices_updated=self._on_bridge_prices_updated,
                 on_price_permanently_failed=self._on_bridge_prices_failed,
+                on_disambiguate_item=self._disambiguate_bridge_item,
                 boundary_ttl_hours=config.elvebredd_boundary_ttl_hours,
                 stable_ttl_hours=config.elvebredd_stable_ttl_hours,
             )
@@ -533,13 +534,45 @@ class TicketAuditorBot(discord.Client):
                     f"auto-resuming **{len(requeued_jobs)}** paused ticket(s)!"
                 )
 
+    async def _disambiguate_bridge_item(
+        self,
+        *,
+        raw_item: str,
+        variant: str,
+        potions: str,
+        candidates: list[dict[str, Any]],
+        context_snippet: str = "",
+    ) -> Any:
+        """Delegate ambiguous Elvebredd candidate selection to Layer-2 Gemini disambiguation."""
+        return await self.llm.disambiguate_item(
+            raw_item=raw_item,
+            variant=variant,
+            potions=potions,
+            candidates=candidates,
+            context_snippet=context_snippet,
+        )
+
     async def _on_bridge_prices_failed(self, failed_items: list[dict[str, Any]]) -> None:
         if not failed_items:
             return
-        lines = [
-            f"• **{f['item']}** (`{f['variant']}` `{f['potions']}`): `{f.get('last_error') or 'not found'}`"
-            for f in failed_items[:8]
-        ]
+        lines: list[str] = []
+        for f in failed_items[:8]:
+            line = f"• **{f['item']}** (`{f['variant']}` `{f['potions']}`): `{f.get('last_error') or 'not found'}`"
+            raw_cands = f.get("candidates_json")
+            if raw_cands:
+                try:
+                    cands = json.loads(str(raw_cands))
+                    if isinstance(cands, list) and cands:
+                        names = [
+                            str(c.get("name") or c.get("alt") or "").strip()
+                            for c in cands[:5]
+                            if isinstance(c, dict) and (c.get("name") or c.get("alt"))
+                        ]
+                        if names:
+                            line += "\n  Closest on Elvebredd: " + ", ".join(f"`{n}`" for n in names)
+                except Exception:
+                    pass
+            lines.append(line)
         ch = await self._get_log_channel()
         if ch is not None:
             await ch.send(

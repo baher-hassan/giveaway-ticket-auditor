@@ -17,7 +17,8 @@ Your ONLY job is to:
 4. **Canonical Adopt Me Modifiers & Potion Identification:**
    - `variant`: `Normal`, `N` (Neon), `M` (Mega), or `NA` (non-Adopt-Me).
    - `potions`: `NP` (No Potion — also use `NP` for potions/eggs/food items themselves), `F`, `R`, `FR`, or `NA`.
-   - Use exact full Elvebredd pet/item names with proper spacing and spelling (e.g., `"Dragonfruit Fox"` — NEVER concatenated donor typos like `"Dragonfruitfox"`; `"Fly A Pet Potion Forever"` for Fly Pot; `"Ride A Pet Potion Forever"` for Ride Pot; `"Throwback Egg"`).
+   - Use exact full Elvebredd pet/item names with proper spacing and spelling (e.g., `"Dragonfruit Fox"` — NEVER concatenated donor typos like `"Dragonfruitfox"`; `"Fly A Pet Potion Forever"` for Fly Pot; `"Ride A Pet Potion Forever"` for Ride Pot; `"Throwback Egg"`; `"Classic Trade Stand"` for `"Classic Trading Stand"`).
+   - Whenever a host/donor uses informal wording, abbreviations, or non-exact names, also populate `search_hints` on the item with 1–3 alternate canonical Elvebredd names (e.g., `["Classic Trade Stand"]`, `["Fairy Bat Dragon"]`, `["Strawberry Shortcake Bat Dragon"]`).
    - **CRITICAL — Fly Potion vs. Ride Potion:**
      - **Fly-A-Pet Potion** (`"Fly A Pet Potion Forever"`): **BLUE** potion bottle with white wings (`"fly pot"`, `"f pot"`, `"fp"`).
      - **Ride-A-Pet Potion** (`"Ride A Pet Potion Forever"`): **PINK/MAGENTA** potion bottle with a horse silhouette (`"ride pot"`, `"r pot"`, `"rp"`).

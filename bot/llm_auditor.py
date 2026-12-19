@@ -51,9 +51,28 @@ class PayoutItemExtract(BaseModel):
     variant: Literal["Normal", "N", "M", "NA"] = "Normal"
     potions: Literal["NP", "F", "R", "FR", "NA"] = "NP"
     quantity: int = Field(default=1, ge=1)
+    search_hints: list[str] = Field(
+        default_factory=list,
+        description="Optional 1-3 alternate canonical Elvebredd item names when the host used informal wording, typos, or shorthand (e.g. ['Classic Trade Stand'] for 'Classic Trading Stand').",
+    )
     unit_robux: float | None = None
     unit_usd: float | None = None
     house_item_count: int | None = None
+
+
+class ItemDisambiguationResult(BaseModel):
+    """Structured Layer-2 Gemini disambiguation output for ambiguous Elvebredd search results."""
+
+    selected_name: str | None = Field(
+        default=None,
+        description="Exact candidate name from the provided Elvebredd list, or null if uncertain/no candidate matches.",
+    )
+    confidence: Literal["HIGH", "MEDIUM", "LOW"] = "LOW"
+    is_generic_shorthand: bool = Field(
+        default=False,
+        description="True if raw_item is context-dependent shorthand (e.g. 'stand', 'bat', 'dragon') that must NOT be saved as a global alias.",
+    )
+    reason: str = ""
 
 
 class WinnerPayoutExtract(BaseModel):
@@ -355,3 +374,90 @@ class GeminiAuditor:
             model_used=model,
             escalated=escalated,
         )
+
+    async def disambiguate_item(
+        self,
+        *,
+        raw_item: str,
+        variant: str = "Normal",
+        potions: str = "NP",
+        candidates: list[dict[str, object]],
+        context_snippet: str = "",
+    ) -> ItemDisambiguationResult:
+        """Pick the exact Elvebredd catalog item from ambiguous candidates using ticket context."""
+        from google.genai import types
+
+        exact_lookup: dict[str, str] = {}
+        cand_lines: list[str] = []
+        for idx, c in enumerate(candidates[:12], start=1):
+            cname = str(c.get("name") or c.get("alt") or "").strip()
+            if not cname:
+                continue
+            exact_lookup[cname.lower()] = cname
+            ctype = str(c.get("type") or c.get("data_type") or "").strip()
+            cscore = c.get("score")
+            meta_parts = [p for p in (ctype, f"score={cscore}" if cscore is not None else "") if p]
+            meta = f" ({', '.join(meta_parts)})" if meta_parts else ""
+            cand_lines.append(f"{idx}. {cname}{meta}")
+
+        if not cand_lines:
+            return ItemDisambiguationResult(selected_name=None, confidence="LOW", reason="No candidates provided.")
+
+        prompt = (
+            "You are matching a Roblox Adopt Me giveaway item mentioned by a Discord host/donor "
+            "to the EXACT item name on elvebredd.com.\n"
+            "Rules:\n"
+            "- Pick ONLY from the numbered candidate list below, returning the EXACT spelling.\n"
+            "- If none of the candidates match, or if the ticket context does not distinguish between "
+            "multiple plausible candidates (e.g., 'dragon' with no hint whether it is Dragon vs Frost Dragon), "
+            "return selected_name=null and confidence='LOW'.\n"
+            "- Set is_generic_shorthand=true if raw_item is ambiguous standalone slang ('stand', 'bat', 'dragon', 'egg', 'pot') "
+            "that could refer to different items in other tickets.\n\n"
+            f"raw_item: {raw_item}\n"
+            f"variant: {variant} | potions: {potions}\n"
+            f"ticket_context: {context_snippet or '(none)'}\n\n"
+            "Elvebredd candidates:\n" + "\n".join(cand_lines)
+        )
+
+        thinking_cfg = None
+        if hasattr(types, "ThinkingConfig"):
+            budget = min(128, max(0, int(self.config.gemini_thinking_budget)))
+            thinking_cfg = types.ThinkingConfig(thinking_budget=budget)
+
+        gen_kwargs: dict[str, object] = {
+            "response_mime_type": "application/json",
+            "response_schema": ItemDisambiguationResult,
+            "temperature": 0.0,
+        }
+        if thinking_cfg is not None:
+            gen_kwargs["thinking_config"] = thinking_cfg
+        gen_config = types.GenerateContentConfig(**gen_kwargs)
+
+        client = self._get_client()
+        await self.rate_limiter.acquire()
+        response = await client.aio.models.generate_content(
+            model=self.config.gemini_model,
+            contents=[prompt],
+            config=gen_config,
+        )
+        usage = getattr(response, "usage_metadata", None)
+        tokens_in = int(getattr(usage, "prompt_token_count", 0) or 0)
+        tokens_out = int(getattr(usage, "candidates_token_count", 0) or 0)
+        self.store.record_api_usage(tokens_in=tokens_in, tokens_out=tokens_out, requests=1)
+
+        parsed_obj = getattr(response, "parsed", None)
+        if not isinstance(parsed_obj, ItemDisambiguationResult):
+            raw_text = (getattr(response, "text", None) or "").strip()
+            if not raw_text:
+                return ItemDisambiguationResult(selected_name=None, confidence="LOW", reason="Empty model response.")
+            parsed_obj = ItemDisambiguationResult.model_validate_json(raw_text)
+
+        # Strictly validate returned selection against exact provided candidates
+        if parsed_obj.selected_name:
+            matched_exact = exact_lookup.get(parsed_obj.selected_name.strip().lower())
+            if matched_exact and parsed_obj.confidence in {"HIGH", "MEDIUM"}:
+                parsed_obj.selected_name = matched_exact
+            else:
+                parsed_obj.selected_name = None
+                parsed_obj.confidence = "LOW"
+        return parsed_obj

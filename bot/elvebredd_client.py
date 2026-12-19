@@ -7,6 +7,13 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from bot.browser_manager import BrowserManager
+from bot.item_matcher import (
+    CURATED_ITEM_ALIASES,
+    evaluate_candidates,
+    generate_search_queries,
+    is_safe_to_learn_alias,
+    resolve_curated_alias,
+)
 from bot.storage import AuditStore
 from scripts import audit_tools
 
@@ -38,29 +45,24 @@ class ElvebreddPricePendingError(RuntimeError):
             or f"Awaiting Elvebredd Shark prices via browser bridge for: {labels}"
         )
 
-_SEARCH_ALIASES: dict[str, str] = {
-    "ride pot": "Ride A Pet Potion Forever",
-    "ride potion": "Ride A Pet Potion Forever",
-    "r pot": "Ride A Pet Potion Forever",
-    "r potion": "Ride A Pet Potion Forever",
-    "ride-a-pet-potion": "Ride A Pet Potion Forever",
-    "ride a pet potion": "Ride A Pet Potion Forever",
-    "fly pot": "Fly A Pet Potion Forever",
-    "fly potion": "Fly A Pet Potion Forever",
-    "f pot": "Fly A Pet Potion Forever",
-    "f potion": "Fly A Pet Potion Forever",
-    "fly-a-pet-potion": "Fly A Pet Potion Forever",
-    "fly a pet potion": "Fly A Pet Potion Forever",
-}
+_SEARCH_ALIASES: dict[str, str] = CURATED_ITEM_ALIASES
 
 _NUMBER_RE = re.compile(r"\b(\d+(?:\.\d+)?)\b")
 
 
-def canonical_search_name(item_name: str) -> str:
-    """Resolve known shorthand Adopt Me item names to exact Elvebredd search terms."""
+def canonical_search_name(item_name: str, *, store: AuditStore | None = None) -> str:
+    """Resolve curated Adopt Me shorthand and learned SQLite aliases to exact Elvebredd names."""
     cleaned = item_name.strip()
-    alias = _SEARCH_ALIASES.get(cleaned.lower())
-    return alias if alias else cleaned
+    if not cleaned:
+        return cleaned
+    alias = resolve_curated_alias(cleaned)
+    if alias:
+        return alias
+    if store is not None:
+        learned = store.get_learned_alias(cleaned)
+        if learned:
+            return learned
+    return cleaned
 
 
 class ElvebreddClient:
@@ -94,11 +96,18 @@ class ElvebreddClient:
         """Ensure all requested Adopt Me items (+ FR Frost Dragon) are freshly cached."""
         b_ttl = self.boundary_ttl_hours if ttl_hours is None else int(ttl_hours)
         s_ttl = self.stable_ttl_hours if stable_ttl_hours is None else int(stable_ttl_hours)
-        requested: list[dict[str, str]] = []
+        requested: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
 
-        def _add(name: str, variant: str, potions: str) -> None:
-            canon_name = canonical_search_name(name)
+        def _add(
+            name: str,
+            variant: str,
+            potions: str,
+            *,
+            search_hints: list[str] | None = None,
+            context_snippet: str | None = None,
+        ) -> None:
+            canon_name = canonical_search_name(name, store=self.store)
             norm_var = audit_tools.canonicalize_variant(variant)
             norm_pot = audit_tools.canonicalize_potions(potions)
             key = audit_tools.normalize_item_key(canon_name, norm_var, norm_pot)
@@ -111,6 +120,12 @@ class ElvebreddClient:
                         "variant": norm_var,
                         "potions": norm_pot,
                         "key": key,
+                        "search_hints": [
+                            str(h).strip()
+                            for h in (search_hints or [])
+                            if isinstance(h, str) and str(h).strip()
+                        ][:5],
+                        "context_snippet": (context_snippet or "").strip()[:500] or None,
                     }
                 )
 
@@ -125,6 +140,8 @@ class ElvebreddClient:
                 name,
                 str(raw.get("variant") or "Normal"),
                 str(raw.get("potions") or "NP"),
+                search_hints=raw.get("search_hints") if isinstance(raw.get("search_hints"), list) else None,
+                context_snippet=str(raw.get("context_snippet") or "") or None,
             )
 
         resolved: dict[str, dict[str, Any]] = {}
@@ -249,22 +266,40 @@ class ElvebreddClient:
 
                 for req in misses:
                     try:
-                        val = await self._lookup_single_on_page(
+                        val, matched_name, match_mode = await self._lookup_single_on_page(
                             page,
                             item=req["item"],
                             variant=req["variant"],
                             potions=req["potions"],
+                            search_hints=req.get("search_hints"),
                         )
                         if val is not None:
+                            eff_matched = matched_name or req["item"]
+                            notes = (
+                                f"Elvebredd Shark mode {req['variant']} {req['potions']} "
+                                f"(matched: {eff_matched})"
+                            )
                             results.append(
                                 {
                                     "item": req["item"],
                                     "variant": req["variant"],
                                     "potions": req["potions"],
                                     "shark_value": val,
-                                    "notes": f"Elvebredd Shark mode {req['variant']} {req['potions']}",
+                                    "notes": notes,
                                 }
                             )
+                            if eff_matched != req["item"]:
+                                results.append(
+                                    {
+                                        "item": eff_matched,
+                                        "variant": req["variant"],
+                                        "potions": req["potions"],
+                                        "shark_value": val,
+                                        "notes": notes,
+                                    }
+                                )
+                                if is_safe_to_learn_alias(req["item"], eff_matched, match_mode=match_mode):
+                                    self.store.save_learned_alias(req["item"], eff_matched, source="playwright")
                         else:
                             logger.warning(
                                 "Could not extract Shark value for %s (%s %s)",
@@ -306,8 +341,9 @@ class ElvebreddClient:
         item: str,
         variant: str,
         potions: str,
-    ) -> float | None:
-        """Search one item on the Elvebredd calculator, toggle variant/potions, and read its Shark value."""
+        search_hints: list[str] | None = None,
+    ) -> tuple[float | None, str | None, str]:
+        """Search one item on Elvebredd using multi-query fuzzy matching, then read its Shark value."""
         search_input = page.locator('input[type="search"][name="pets-menu-search"]').first
         if await search_input.count() == 0 or not await search_input.is_visible():
             add_slot = page.get_by_role("button", name="Add Pets Button").first
@@ -317,7 +353,7 @@ class ElvebreddClient:
 
         search_input = page.locator('input[type="search"][name="pets-menu-search"]').first
         if await search_input.count() == 0:
-            return None
+            return None, None, "no_match"
 
         # Set desired variant (D/N/M) and potion (F/R) toggles inside the picker modal
         target_variant_attr = "D" if variant == "Normal" else variant
@@ -325,17 +361,66 @@ class ElvebreddClient:
         await self._set_data_attribute_toggle(page, "F", desired=potions in {"F", "FR"})
         await self._set_data_attribute_toggle(page, "R", desired=potions in {"R", "FR"})
 
-        await search_input.fill("")
-        await search_input.fill(item)
-        await page.wait_for_timeout(600)
+        queries = generate_search_queries(item, search_hints=search_hints, max_queries=6)
+        collected: list[dict[str, Any]] = []
+        decision = None
+        last_query = ""
 
-        # Match exact img[alt] inside div.pet (preferring data-type="pets" over pet wear)
-        escaped = item.replace('"', '\\"')
-        item_locator = page.locator(f'div[role="grid"] div.pet[data-type="pets"]:has(img[alt="{escaped}"])').first
-        if await item_locator.count() == 0:
+        tile_js = """
+        () => {
+          const grid = document.querySelector('div[role="grid"]') || document;
+          const tiles = Array.from(grid.querySelectorAll('div.pet'));
+          const out = [];
+          for (const t of tiles) {
+            const st = window.getComputedStyle(t);
+            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+            const r = t.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const img = t.querySelector('img[alt]');
+            if (!img) continue;
+            const alt = (img.getAttribute('alt') || '').trim();
+            if (!alt) continue;
+            out.push({ alt, data_type: (t.getAttribute('data-type') || '').trim().toLowerCase() });
+          }
+          return out;
+        }
+        """
+
+        for q in queries:
+            await search_input.fill("")
+            await search_input.fill(q)
+            await page.wait_for_timeout(550)
+            last_query = q
+            try:
+                tiles = await page.evaluate(tile_js)
+            except Exception:
+                tiles = []
+            for t in tiles or []:
+                collected.append({"alt": t["alt"], "data_type": t["data_type"], "query_used": q})
+            decision = evaluate_candidates(item, collected, search_hints=search_hints)
+            if decision.mode in {"exact", "high_fuzzy"} and decision.winner is not None:
+                break
+
+        if decision is None or decision.winner is None:
+            return None, None, decision.mode if decision else "no_match"
+
+        winner = decision.winner
+        if winner.query_used and winner.query_used != last_query:
+            await search_input.fill("")
+            await search_input.fill(winner.query_used)
+            await page.wait_for_timeout(500)
+
+        escaped = winner.name.replace('"', '\\"')
+        if winner.data_type:
+            item_locator = page.locator(
+                f'div[role="grid"] div.pet[data-type="{winner.data_type}"]:has(img[alt="{escaped}"])'
+            ).first
+            if await item_locator.count() == 0:
+                item_locator = page.locator(f'div[role="grid"] div.pet:has(img[alt="{escaped}"])').first
+        else:
             item_locator = page.locator(f'div[role="grid"] div.pet:has(img[alt="{escaped}"])').first
         if await item_locator.count() == 0:
-            return None
+            return None, None, "no_match"
 
         await item_locator.click(timeout=3_000)
         await page.wait_for_timeout(500)
@@ -362,7 +447,7 @@ class ElvebreddClient:
             await page.reload(wait_until="domcontentloaded", timeout=20_000)
             await self._ensure_shark_mode(page)
 
-        return val
+        return val, winner.name, decision.mode
 
     async def _set_data_attribute_toggle(self, page: Any, attr: str, *, desired: bool) -> None:
         try:

@@ -1732,6 +1732,239 @@ class TestHostingReadiness(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_item_matcher_fuzzy_scoring_queries_and_alias_safety(self) -> None:
+        from bot.item_matcher import (
+            evaluate_candidates,
+            generate_search_queries,
+            is_safe_to_learn_alias,
+            resolve_curated_alias,
+        )
+
+        self.assertEqual(resolve_curated_alias("ssbd"), "Strawberry Shortcake Bat Dragon")
+        self.assertEqual(resolve_curated_alias("Classic Trading Stand"), "Classic Trade Stand")
+        self.assertIsNone(resolve_curated_alias("stand"))
+
+        # Multi-query generation breaks non-exact wording into stemmed phrase + sub-phrases + tokens
+        queries = generate_search_queries("Deluxe Trading Stand", search_hints=["Deluxe Trade Stand"])
+        self.assertIn("Deluxe Trade Stand", queries)
+        self.assertTrue(any("trade" in q.lower() for q in queries))
+        self.assertLessEqual(len(queries), 6)
+
+        # High-confidence fuzzy match resolves without needing exact catalog wording
+        dec = evaluate_candidates(
+            "Deluxe Trading Stand",
+            [
+                {"alt": "Deluxe Trade Stand", "data_type": "toys", "query_used": "trade stand"},
+                {"alt": "Lemonade Stand", "data_type": "toys", "query_used": "stand"},
+                {"alt": "Hotdog Stand", "data_type": "toys", "query_used": "stand"},
+            ],
+        )
+        self.assertEqual(dec.mode, "high_fuzzy")
+        self.assertIsNotNone(dec.winner)
+        self.assertEqual(dec.winner.name, "Deluxe Trade Stand")
+
+        # Ambiguous generic word returns "ambiguous" with ranked candidates instead of blind guess
+        amb = evaluate_candidates(
+            "stand",
+            [
+                {"alt": "Classic Trade Stand", "data_type": "toys"},
+                {"alt": "Lemonade Stand", "data_type": "toys"},
+                {"alt": "Hotdog Stand", "data_type": "toys"},
+            ],
+        )
+        self.assertEqual(amb.mode, "ambiguous")
+        self.assertIsNone(amb.winner)
+        self.assertEqual(len(amb.candidates), 3)
+
+        # Alias learning safety: unambiguous multi-word typo allowed; generic shorthand rejected
+        self.assertTrue(
+            is_safe_to_learn_alias(
+                "Deluxe Trading Stand",
+                "Deluxe Trade Stand",
+                match_mode="high_fuzzy",
+            )
+        )
+        self.assertFalse(
+            is_safe_to_learn_alias(
+                "stand",
+                "Classic Trade Stand",
+                match_mode="gemini_high",
+                is_generic_shorthand=True,
+            )
+        )
+        self.assertFalse(is_safe_to_learn_alias("bat", "Bat Dragon", match_mode="gemini_high"))
+
+    def test_price_bridge_ws_disambiguation_roundtrip_and_uncertain_failure(self) -> None:
+        import aiohttp
+        from bot.llm_auditor import ItemDisambiguationResult
+        from bot.price_bridge import PriceBridgeServer
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                store = AuditStore(
+                    db_path=root / "auditor.db",
+                    audit_index_path=root / "audit-index.json",
+                    elvebredd_cache_path=root / "elvebredd-cache.json",
+                    persistent_connection=True,
+                )
+                store.initialize()
+
+                disamb_calls: list[dict[str, object]] = []
+                failed_alerts: list[dict[str, object]] = []
+
+                async def _fake_disambiguate(
+                    *,
+                    raw_item: str,
+                    variant: str,
+                    potions: str,
+                    candidates: list[dict[str, object]],
+                    context_snippet: str = "",
+                ) -> ItemDisambiguationResult:
+                    disamb_calls.append({"raw_item": raw_item, "context": context_snippet, "count": len(candidates)})
+                    if raw_item.lower() == "choc bat":
+                        return ItemDisambiguationResult(
+                            selected_name="Chocolate Chip Bat Dragon",
+                            confidence="HIGH",
+                            is_generic_shorthand=False,
+                            reason="Matched from ticket context.",
+                        )
+                    return ItemDisambiguationResult(
+                        selected_name=None,
+                        confidence="LOW",
+                        is_generic_shorthand=True,
+                        reason="Uncertain which stand the donor meant.",
+                    )
+
+                async def _on_failed(items: list[dict[str, object]]) -> None:
+                    failed_alerts.extend(items)
+
+                bridge = PriceBridgeServer(
+                    store=store,
+                    host="127.0.0.1",
+                    port=0,
+                    token="disamb-token",
+                    on_disambiguate_item=_fake_disambiguate,
+                    on_price_permanently_failed=_on_failed,
+                )
+                await bridge.start()
+                try:
+                    base_ws = f"ws://127.0.0.1:{bridge.bound_port}/api/ws?token=disamb-token&client_id=ff-v21"
+
+                    # Enqueue one disambiguatable shorthand + one genuinely uncertain item
+                    store.enqueue_price_requests(
+                        [
+                            {
+                                "item": "choc bat",
+                                "variant": "Normal",
+                                "potions": "FR",
+                                "search_hints": ["Chocolate Chip Bat Dragon"],
+                                "context_snippet": "M4: giving away fr choc bat dragon",
+                            }
+                        ]
+                    )
+
+                    async with aiohttp.ClientSession() as session:
+                        async with session.ws_connect(base_ws) as ws:
+                            hello = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(hello["type"], "hello")
+
+                            first_push = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(first_push["type"], "jobs")
+                            job = first_push["jobs"][0]
+                            self.assertEqual(job["item"], "choc bat")
+                            self.assertEqual(job["search_hints"], ["Chocolate Chip Bat Dragon"])
+                            self.assertIsNone(job["exact_target"])
+
+                            # Extension reports ambiguous candidates -> VPS runs Gemini -> immediately pushes exact_target
+                            await ws.send_json(
+                                {
+                                    "type": "results",
+                                    "client_id": "ff-v21",
+                                    "results": [
+                                        {
+                                            "item_key": job["item_key"],
+                                            "item": "choc bat",
+                                            "variant": "Normal",
+                                            "potions": "FR",
+                                            "status": "ambiguous",
+                                            "candidates": [
+                                                {"name": "Chocolate Chip Bat Dragon", "type": "pets", "score": 0.72},
+                                                {"name": "Strawberry Shortcake Bat Dragon", "type": "pets", "score": 0.61},
+                                            ],
+                                        }
+                                    ],
+                                }
+                            )
+                            ack1 = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(ack1["type"], "ack")
+                            self.assertEqual(ack1["disambiguated_requeued"], 1)
+
+                            second_push = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(second_push["type"], "jobs")
+                            self.assertEqual(second_push["jobs"][0]["exact_target"], "Chocolate Chip Bat Dragon")
+
+                            # Extension clicks exact_target and returns price
+                            await ws.send_json(
+                                {
+                                    "type": "results",
+                                    "client_id": "ff-v21",
+                                    "results": [
+                                        {
+                                            "item_key": job["item_key"],
+                                            "item": "choc bat",
+                                            "variant": "Normal",
+                                            "potions": "FR",
+                                            "shark_value": 12.5,
+                                            "matched_name": "Chocolate Chip Bat Dragon",
+                                            "match_mode": "gemini_high",
+                                            "status": "ok",
+                                        }
+                                    ],
+                                }
+                            )
+                            ack2 = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(ack2["resolved"], 1)
+
+                            # Both requested & canonical keys cached
+                            hit_canon = store.get_cached_item("Chocolate Chip Bat Dragon", "Normal", "FR")
+                            self.assertEqual(hit_canon["status"], "HIT")
+                            self.assertEqual(hit_canon["entry"]["shark_value"], 12.5)
+
+                            # Now test uncertain item -> pauses with candidate suggestions saved
+                            store.enqueue_price_requests([{"item": "mystery stand", "variant": "Normal", "potions": "NP"}])
+                            await bridge.push_pending_jobs()
+                            uncertain_push = await ws.receive_json(timeout=2.0)
+                            ujob = uncertain_push["jobs"][0]
+                            await ws.send_json(
+                                {
+                                    "type": "results",
+                                    "client_id": "ff-v21",
+                                    "results": [
+                                        {
+                                            "item_key": ujob["item_key"],
+                                            "item": "mystery stand",
+                                            "variant": "Normal",
+                                            "potions": "NP",
+                                            "status": "ambiguous",
+                                            "candidates": [
+                                                {"name": "Classic Trade Stand", "type": "toys", "score": 0.65},
+                                                {"name": "Lemonade Stand", "type": "toys", "score": 0.62},
+                                            ],
+                                        }
+                                    ],
+                                }
+                            )
+                            ack3 = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(ack3["permanently_failed"], 1)
+                            self.assertEqual(len(failed_alerts), 1)
+                            self.assertIn("Classic Trade Stand", str(failed_alerts[0].get("candidates_json") or ""))
+                finally:
+                    await bridge.stop()
+                    store.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

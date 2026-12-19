@@ -3,7 +3,7 @@ const CALCULATOR_URL_PATTERN = "https://elvebredd.com/adopt-me-calculator*";
 const WATCHDOG_ALARM = "elvebredd-ws-watchdog";
 const CLOSE_TAB_ALARM = "elvebredd-close-managed-tab";
 const CLOSE_TAB_IDLE_MINUTES = 0.75; // ~45 seconds idle before auto-closing background tab
-const EXT_VERSION = "2.0.0";
+const EXT_VERSION = "2.1.0";
 const BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
 
 const DEFAULT_SETTINGS = {

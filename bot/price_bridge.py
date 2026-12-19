@@ -13,6 +13,7 @@ from typing import Any
 
 from aiohttp import WSMsgType, web
 
+from bot.item_matcher import is_safe_to_learn_alias
 from bot.storage import AuditStore
 from scripts import audit_tools
 
@@ -37,6 +38,7 @@ class PriceBridgeServer:
         token: str,
         on_prices_updated: Callable[[list[dict[str, Any]], list[dict[str, Any]]], Awaitable[None]] | None = None,
         on_price_permanently_failed: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
+        on_disambiguate_item: Callable[..., Awaitable[Any]] | None = None,
         online_ttl_seconds: float = 30.0,
         boundary_ttl_hours: int = 24,
         stable_ttl_hours: int = 72,
@@ -47,6 +49,7 @@ class PriceBridgeServer:
         self.token = token.strip()
         self.on_prices_updated = on_prices_updated
         self.on_price_permanently_failed = on_price_permanently_failed
+        self.on_disambiguate_item = on_disambiguate_item
         self.online_ttl_seconds = float(online_ttl_seconds)
         self.boundary_ttl_hours = int(boundary_ttl_hours)
         self.stable_ttl_hours = int(stable_ttl_hours)
@@ -62,9 +65,32 @@ class PriceBridgeServer:
         self._last_paused: bool = False
         self._last_version: str | None = None
         self._update_event = asyncio.Event()
+        self._generic_shorthand_keys: set[str] = set()
 
         # Active WebSocket clients (Firefox instant push)
         self._ws_clients: dict[web.WebSocketResponse, dict[str, Any]] = {}
+
+    @staticmethod
+    def _serialize_job_row(row: dict[str, Any]) -> dict[str, Any]:
+        hints: list[str] = []
+        raw_hints = row.get("search_hints_json")
+        if raw_hints:
+            try:
+                parsed = json.loads(str(raw_hints))
+                if isinstance(parsed, list):
+                    hints = [str(h).strip() for h in parsed if isinstance(h, str) and str(h).strip()][:5]
+            except Exception:
+                hints = []
+        exact_target = str(row.get("resolved_name") or "").strip() or None
+        return {
+            "item_key": row["item_key"],
+            "item": row["item"],
+            "variant": row["variant"],
+            "potions": row["potions"],
+            "attempts": int(row["attempts"]),
+            "search_hints": hints,
+            "exact_target": exact_target,
+        }
 
     # --- Connection state helpers ---
 
@@ -169,16 +195,7 @@ class PriceBridgeServer:
         if not claimed:
             return 0
 
-        jobs = [
-            {
-                "item_key": r["item_key"],
-                "item": r["item"],
-                "variant": r["variant"],
-                "potions": r["potions"],
-                "attempts": int(r["attempts"]),
-            }
-            for r in claimed
-        ]
+        jobs = [self._serialize_job_row(r) for r in claimed]
         try:
             await target_ws.send_json({"type": "jobs", "jobs": jobs})
             logger.info(
@@ -301,6 +318,7 @@ class PriceBridgeServer:
 
         resolved_items: list[dict[str, Any]] = []
         permanently_failed: list[dict[str, Any]] = []
+        disambiguated_requeued = 0
         retried_failures = 0
 
         for entry in results:
@@ -344,6 +362,15 @@ class PriceBridgeServer:
                     continue
 
                 matched_name = str(entry.get("matched_name") or item_name).strip()
+                match_mode = str(entry.get("match_mode") or "").strip().lower()
+                is_generic = item_key in self._generic_shorthand_keys
+                self._generic_shorthand_keys.discard(item_key)
+                learn = is_safe_to_learn_alias(
+                    item_name,
+                    matched_name,
+                    match_mode=match_mode or ("gemini_high" if not is_generic else ""),
+                    is_generic_shorthand=is_generic,
+                )
                 notes = f"Resolved via Elvebredd Firefox Bridge (matched: {matched_name})"
                 canon_key = self.store.resolve_price_request(
                     item_key=item_key or None,
@@ -351,17 +378,92 @@ class PriceBridgeServer:
                     variant=variant,
                     potions=potions,
                     shark_value=shark_val,
+                    matched_name=matched_name,
+                    learn_alias=learn,
                     notes=notes,
                 )
                 resolved_items.append(
                     {
                         "item_key": canon_key,
                         "item": item_name,
+                        "matched_name": matched_name,
                         "variant": audit_tools.canonicalize_variant(variant),
                         "potions": audit_tools.canonicalize_potions(potions),
                         "shark_value": shark_val,
                     }
                 )
+            elif status == "ambiguous":
+                raw_cands = entry.get("candidates")
+                candidates = [c for c in (raw_cands if isinstance(raw_cands, list) else []) if isinstance(c, dict)][:12]
+                req_row = self.store.get_price_request(item_key) if item_key else None
+                already_tried = bool(req_row and int(req_row.get("disambiguation_attempted") or 0) > 0)
+                req_item = str((req_row or {}).get("item") or entry.get("item") or "").strip()
+                req_var = str((req_row or {}).get("variant") or entry.get("variant") or "Normal").strip()
+                req_pot = str((req_row or {}).get("potions") or entry.get("potions") or "NP").strip()
+                ctx_snippet = str((req_row or {}).get("context_snippet") or "").strip()
+
+                picked_name: str | None = None
+                pick_reason = ""
+                pick_generic = False
+                if self.on_disambiguate_item is not None and not already_tried and candidates:
+                    try:
+                        disamb = await self.on_disambiguate_item(
+                            raw_item=req_item,
+                            variant=req_var,
+                            potions=req_pot,
+                            candidates=candidates,
+                            context_snippet=ctx_snippet,
+                        )
+                        if isinstance(disamb, dict):
+                            picked_name = str(disamb.get("selected_name") or "").strip() or None
+                            pick_reason = str(disamb.get("reason") or "").strip()
+                            pick_generic = bool(disamb.get("is_generic_shorthand", False))
+                        elif disamb is not None:
+                            picked_name = str(getattr(disamb, "selected_name", None) or "").strip() or None
+                            pick_reason = str(getattr(disamb, "reason", "") or "").strip()
+                            pick_generic = bool(getattr(disamb, "is_generic_shorthand", False))
+                    except Exception as exc:
+                        logger.warning("Layer-2 Gemini disambiguation failed for %s: %s", item_key, exc)
+                        pick_reason = f"Disambiguation error: {exc}"
+
+                if item_key:
+                    if picked_name:
+                        if pick_generic:
+                            self._generic_shorthand_keys.add(item_key)
+                        self.store.update_price_request_disambiguation(
+                            item_key,
+                            resolved_name=picked_name,
+                            candidates=candidates,
+                            mark_failed=False,
+                            error=None,
+                        )
+                        disambiguated_requeued += 1
+                        logger.info(
+                            "Layer-2 Gemini disambiguated %r -> %r (generic=%s); re-pushing to Firefox.",
+                            req_item,
+                            picked_name,
+                            pick_generic,
+                        )
+                    else:
+                        cand_names = [
+                            str(c.get("name") or c.get("alt") or "").strip()
+                            for c in candidates
+                            if c.get("name") or c.get("alt")
+                        ]
+                        err_msg = pick_reason or (
+                            f"Ambiguous item '{req_item}' — could not confidently pick from Elvebredd candidates"
+                            if cand_names
+                            else f"Item '{req_item}' not found in Elvebredd search results"
+                        )
+                        fail_row = self.store.update_price_request_disambiguation(
+                            item_key,
+                            resolved_name=None,
+                            candidates=candidates,
+                            mark_failed=True,
+                            error=err_msg,
+                        )
+                        if fail_row:
+                            permanently_failed.append(fail_row)
             else:
                 err_msg = str(entry.get("error") or "Browser lookup failed").strip()
                 if item_key:
@@ -395,6 +497,7 @@ class PriceBridgeServer:
         return {
             "ok": True,
             "resolved": len(resolved_items),
+            "disambiguated_requeued": disambiguated_requeued,
             "retried_failures": retried_failures,
             "permanently_failed": len(permanently_failed),
             "requeued_jobs": len(requeued_jobs),
@@ -572,16 +675,7 @@ class PriceBridgeServer:
             return web.json_response({"ok": True, "jobs": []})
 
         claimed = self.store.claim_pending_price_requests(client_id=client_id, limit=limit)
-        jobs = [
-            {
-                "item_key": r["item_key"],
-                "item": r["item"],
-                "variant": r["variant"],
-                "potions": r["potions"],
-                "attempts": int(r["attempts"]),
-            }
-            for r in claimed
-        ]
+        jobs = [self._serialize_job_row(r) for r in claimed]
         if jobs:
             logger.info(
                 "Price bridge claimed %d job(s) for client %s: %s",

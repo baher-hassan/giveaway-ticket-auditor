@@ -42,9 +42,43 @@ class AuditRunResult:
     math_result: dict[str, Any]
 
 
+def _build_item_context_snippet(
+    parsed: ParsedTranscript,
+    extraction: TicketAIExtraction,
+    *,
+    max_chars: int = 420,
+) -> str:
+    """Build a short ticket-context snippet for Layer-2 Gemini item disambiguation."""
+    snippets: list[str] = []
+    for msg in parsed.messages:
+        if msg.is_bot:
+            continue
+        txt = (msg.text or "").strip()
+        if not txt:
+            continue
+        low = txt.lower()
+        if any(k in low for k in ("prize", "giveaway", "drop", "stand", "potion", "egg", "pet", "proof")):
+            compact_line = " ".join(txt.splitlines())[:180]
+            snippets.append(f"{msg.ref} ({msg.author}): {compact_line}")
+        if len(snippets) >= 3:
+            break
+    for ic in extraction.image_checks[:2]:
+        if ic.observed_items:
+            obs = ", ".join(
+                f"{oi.quantity}x {oi.name} ({oi.variant} {oi.potions})"
+                for oi in ic.observed_items[:4]
+            )
+            snippets.append(f"Image {ic.message_ref}: {obs}")
+        elif ic.notes:
+            snippets.append(f"Image {ic.message_ref}: {ic.notes[:100]}")
+    combined = " | ".join(snippets).strip()
+    return combined[:max_chars]
+
+
 def _normalize_payouts(
     extraction: TicketAIExtraction,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    store: AuditStore | None = None,
 ) -> list[dict[str, Any]]:
     cache_map = resolved_cache or {}
     payouts: list[dict[str, Any]] = []
@@ -52,30 +86,34 @@ def _normalize_payouts(
         items_out: list[dict[str, Any]] = []
         for item in wp.items:
             canon_name = (
-                canonical_search_name(item.name)
-                if extraction.form_details.item_category == "ADOPT_ME"
+                canonical_search_name(item.name, store=store)
+                if extraction.form_details.item_category in {"ADOPT_ME", "MIXED"}
                 else item.name.strip()
             )
+            matched_cached: dict[str, Any] | None = None
             if extraction.form_details.item_category in {"ADOPT_ME", "MIXED"}:
                 norm_var = audit_tools.canonicalize_variant(item.variant)
                 norm_pot = audit_tools.canonicalize_potions(item.potions)
-                lookup_key = audit_tools.normalize_item_key(canon_name, norm_var, norm_pot)
-                cached = cache_map.get(lookup_key)
-                if cached and cached.get("item"):
-                    canon_name = str(cached["item"])
+                for candidate_name in (canon_name, item.name.strip()):
+                    if not candidate_name:
+                        continue
+                    lookup_key = audit_tools.normalize_item_key(candidate_name, norm_var, norm_pot)
+                    cached = cache_map.get(lookup_key)
+                    if cached:
+                        matched_cached = cached
+                        if cached.get("matched_name"):
+                            canon_name = str(cached["matched_name"])
+                        elif cached.get("item"):
+                            canon_name = str(cached["item"])
+                        break
             entry: dict[str, Any] = {
                 "name": canon_name,
                 "variant": item.variant,
                 "potions": item.potions,
                 "quantity": item.quantity,
             }
-            if extraction.form_details.item_category in {"ADOPT_ME", "MIXED"}:
-                norm_var = audit_tools.canonicalize_variant(item.variant)
-                norm_pot = audit_tools.canonicalize_potions(item.potions)
-                lookup_key = audit_tools.normalize_item_key(canon_name, norm_var, norm_pot)
-                cached = cache_map.get(lookup_key)
-                if cached and cached.get("shark_value") is not None:
-                    entry["unit_shark_value"] = float(cached["shark_value"])
+            if matched_cached and matched_cached.get("shark_value") is not None:
+                entry["unit_shark_value"] = float(matched_cached["shark_value"])
             if item.unit_robux is not None:
                 entry["unit_robux"] = item.unit_robux
             if item.unit_usd is not None:
@@ -123,6 +161,7 @@ def _build_compact_payload(
     config: BotConfig,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
     value_updates_check: dict[str, Any] | None = None,
+    store: AuditStore | None = None,
 ) -> dict[str, Any]:
     """Combine deterministic parser signals with Gemini extraction for audit_tools.build_and_record()."""
     # Prefer deterministic ?gform2 Roles if parsed from HTML
@@ -240,7 +279,7 @@ def _build_compact_payload(
         "posted_link": posted_link,
         "is_robux_gift_card_or_pass": extraction.is_robux_gift_card_or_pass,
         "form_details": extraction.form_details.model_dump(),
-        "per_winner_payouts": _normalize_payouts(extraction, resolved_cache=resolved_cache),
+        "per_winner_payouts": _normalize_payouts(extraction, resolved_cache=resolved_cache, store=store),
         "image_checks": _merge_image_checks(parsed, extraction),
         "hold_proof": hold_proof_payload,
         "closeout": {
@@ -335,11 +374,14 @@ class AuditPipeline:
             # 4. Resolve Adopt Me Shark values + FR Frost Dragon baseline via cache / Browser Bridge / Playwright
             resolved_cache: dict[str, dict[str, Any]] = {}
             if extraction.form_details.item_category in {"ADOPT_ME", "MIXED"}:
+                ctx_snippet = _build_item_context_snippet(parsed, extraction)
                 adopt_items = [
                     {
                         "name": item.name,
                         "variant": item.variant,
                         "potions": item.potions,
+                        "search_hints": list(item.search_hints or []),
+                        "context_snippet": ctx_snippet,
                     }
                     for wp in extraction.per_winner_payouts
                     for item in wp.items
@@ -362,6 +404,7 @@ class AuditPipeline:
                 extraction=extraction,
                 config=self.config,
                 resolved_cache=resolved_cache,
+                store=self.store,
             )
             async with self._record_lock:
                 build_res = await asyncio.to_thread(

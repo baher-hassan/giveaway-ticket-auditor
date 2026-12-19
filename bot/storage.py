@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from bot.item_matcher import normalize_slug
 from scripts import audit_tools
 
 _SCHEMA_SQL = """
@@ -96,13 +97,35 @@ CREATE TABLE IF NOT EXISTS price_requests (
     claimed_at TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
+    search_hints_json TEXT,
+    context_snippet TEXT,
+    resolved_name TEXT,
+    candidates_json TEXT,
+    disambiguation_attempted INTEGER NOT NULL DEFAULT 0,
     requested_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_price_requests_status
     ON price_requests (status, requested_at);
+
+CREATE TABLE IF NOT EXISTS item_aliases (
+    raw_slug TEXT PRIMARY KEY,
+    raw_name TEXT NOT NULL,
+    canonical_name TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'learned',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
+
+_PRICE_REQUEST_EXTRA_COLS: tuple[tuple[str, str], ...] = (
+    ("search_hints_json", "TEXT"),
+    ("context_snippet", "TEXT"),
+    ("resolved_name", "TEXT"),
+    ("candidates_json", "TEXT"),
+    ("disambiguation_attempted", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -204,9 +227,16 @@ class AuditStore:
             conn.close()
 
     def initialize(self) -> None:
-        """Create schema if missing and import existing Stage 1 JSON data."""
+        """Create schema if missing, apply additive column migrations, and import Stage 1 JSON data."""
         with self._lock, self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(price_requests)").fetchall()
+            }
+            for col_name, col_def in _PRICE_REQUEST_EXTRA_COLS:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE price_requests ADD COLUMN {col_name} {col_def}")
         self.sync_from_stage1_files()
 
     def sync_from_stage1_files(self) -> dict[str, int]:
@@ -767,6 +797,51 @@ class AuditStore:
                 now=now_dt,
             )
 
+    # --- Learned Item Aliases ---
+
+    def get_learned_alias(self, item_name: str) -> str | None:
+        """Look up a previously learned unambiguous `raw_name -> canonical_name` alias."""
+        slug = normalize_slug(item_name)
+        if not slug:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT canonical_name FROM item_aliases WHERE raw_slug = ?",
+                (slug,),
+            ).fetchone()
+            if row and row["canonical_name"]:
+                return str(row["canonical_name"]).strip()
+        return None
+
+    def save_learned_alias(
+        self,
+        raw_name: str,
+        canonical_name: str,
+        *,
+        source: str = "learned",
+        now: datetime | None = None,
+    ) -> bool:
+        """Persist an unambiguous `raw_name -> canonical_name` mapping for future tickets."""
+        slug = normalize_slug(raw_name)
+        canon = canonical_name.strip()
+        if not slug or not canon or slug == normalize_slug(canon):
+            return False
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO item_aliases (raw_slug, raw_name, canonical_name, source, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(raw_slug) DO UPDATE SET
+                    raw_name = excluded.raw_name,
+                    canonical_name = excluded.canonical_name,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (slug, raw_name.strip(), canon, source, now_iso, now_iso),
+            )
+        return True
+
     # --- Browser Price Bridge Requests ---
 
     def enqueue_price_requests(
@@ -774,12 +849,12 @@ class AuditStore:
         items: list[dict[str, Any]],
         *,
         now: datetime | None = None,
-    ) -> list[dict[str, str]]:
+    ) -> list[dict[str, Any]]:
         """Insert or re-open pending price lookup requests for the browser bridge."""
         if not items:
             return []
         now_iso = audit_tools.utc_now_iso(_utc_now(now))
-        enqueued: list[dict[str, str]] = []
+        enqueued: list[dict[str, Any]] = []
         seen: set[str] = set()
 
         with self._lock, self._connect() as conn:
@@ -794,8 +869,13 @@ class AuditStore:
                     continue
                 seen.add(key)
 
+                hints_raw = raw.get("search_hints") or []
+                hints = [str(h).strip() for h in hints_raw if isinstance(h, str) and str(h).strip()][:5]
+                hints_json = json.dumps(hints, ensure_ascii=False) if hints else None
+                ctx_snippet = str(raw.get("context_snippet") or "").strip()[:500] or None
+
                 existing = conn.execute(
-                    "SELECT status FROM price_requests WHERE item_key = ?",
+                    "SELECT status, search_hints_json, context_snippet FROM price_requests WHERE item_key = ?",
                     (key,),
                 ).fetchone()
                 if existing is None:
@@ -803,10 +883,12 @@ class AuditStore:
                         """
                         INSERT INTO price_requests (
                             item_key, item, variant, potions, status,
-                            attempts, requested_at, updated_at
-                        ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                            attempts, search_hints_json, context_snippet,
+                            resolved_name, candidates_json, disambiguation_attempted,
+                            requested_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, NULL, NULL, 0, ?, ?)
                         """,
-                        (key, item_name, norm_var, norm_pot, now_iso, now_iso),
+                        (key, item_name, norm_var, norm_pot, hints_json, ctx_snippet, now_iso, now_iso),
                     )
                 elif str(existing["status"]) in {"resolved", "failed"}:
                     conn.execute(
@@ -814,20 +896,98 @@ class AuditStore:
                         UPDATE price_requests
                         SET item = ?, variant = ?, potions = ?, status = 'pending',
                             claimed_by = NULL, claimed_at = NULL, attempts = 0,
-                            last_error = NULL, requested_at = ?, updated_at = ?
+                            last_error = NULL,
+                            search_hints_json = COALESCE(?, search_hints_json),
+                            context_snippet = COALESCE(?, context_snippet),
+                            resolved_name = NULL, candidates_json = NULL,
+                            disambiguation_attempted = 0,
+                            requested_at = ?, updated_at = ?
                         WHERE item_key = ?
                         """,
-                        (item_name, norm_var, norm_pot, now_iso, now_iso, key),
+                        (item_name, norm_var, norm_pot, hints_json, ctx_snippet, now_iso, now_iso, key),
                     )
+                else:
+                    # Pending/claimed: enrich with hints/context if newly provided
+                    if hints_json or ctx_snippet:
+                        conn.execute(
+                            """
+                            UPDATE price_requests
+                            SET search_hints_json = COALESCE(?, search_hints_json),
+                                context_snippet = COALESCE(?, context_snippet),
+                                updated_at = ?
+                            WHERE item_key = ?
+                            """,
+                            (hints_json, ctx_snippet, now_iso, key),
+                        )
                 enqueued.append(
                     {
                         "item_key": key,
                         "item": item_name,
                         "variant": norm_var,
                         "potions": norm_pot,
+                        "search_hints": hints,
+                        "context_snippet": ctx_snippet,
                     }
                 )
         return enqueued
+
+    def get_price_request(self, item_key: str) -> dict[str, Any] | None:
+        """Fetch one price_requests row by item_key."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM price_requests WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_price_request_disambiguation(
+        self,
+        item_key: str,
+        *,
+        resolved_name: str | None = None,
+        candidates: list[dict[str, Any]] | None = None,
+        mark_failed: bool = False,
+        error: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Record Layer-2 Gemini disambiguation result and either re-queue with exact_target or fail."""
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        cand_json = json.dumps(candidates[:12], ensure_ascii=False) if candidates else None
+        new_status = "failed" if mark_failed else "pending"
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM price_requests WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                """
+                UPDATE price_requests
+                SET status = ?,
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    resolved_name = COALESCE(?, resolved_name),
+                    candidates_json = COALESCE(?, candidates_json),
+                    disambiguation_attempted = 1,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE item_key = ?
+                """,
+                (
+                    new_status,
+                    resolved_name.strip() if resolved_name else None,
+                    cand_json,
+                    (error or "")[:400] or None,
+                    now_iso,
+                    item_key,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM price_requests WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+            return dict(updated) if updated else None
 
     def claim_pending_price_requests(
         self,
@@ -887,28 +1047,46 @@ class AuditStore:
         variant: str = "Normal",
         potions: str = "NP",
         shark_value: float,
+        matched_name: str | None = None,
+        learn_alias: bool = False,
         notes: str | None = None,
         now: datetime | None = None,
     ) -> str:
-        """Persist a resolved Shark value into cache and mark the price request resolved."""
+        """Persist a resolved Shark value into cache (both requested & matched keys) and mark resolved."""
         ref_now = _utc_now(now)
         now_iso = audit_tools.utc_now_iso(ref_now)
         norm_var = audit_tools.canonicalize_variant(variant)
         norm_pot = audit_tools.canonicalize_potions(potions)
-        canon_key = audit_tools.normalize_item_key(item.strip(), norm_var, norm_pot)
+        req_item = item.strip()
+        canon_key = audit_tools.normalize_item_key(req_item, norm_var, norm_pot)
 
-        self.upsert_cached_items(
-            [
-                {
-                    "item": item.strip(),
-                    "variant": norm_var,
-                    "potions": norm_pot,
-                    "shark_value": float(shark_value),
-                    "notes": notes or "Resolved via Elvebredd Browser Bridge",
-                }
-            ],
-            now=ref_now,
-        )
+        cache_entries: list[dict[str, Any]] = [
+            {
+                "item": req_item,
+                "variant": norm_var,
+                "potions": norm_pot,
+                "shark_value": float(shark_value),
+                "notes": notes or "Resolved via Elvebredd Browser Bridge",
+            }
+        ]
+        cleaned_matched = (matched_name or "").strip()
+        if cleaned_matched:
+            matched_key = audit_tools.normalize_item_key(cleaned_matched, norm_var, norm_pot)
+            if matched_key != canon_key:
+                cache_entries.append(
+                    {
+                        "item": cleaned_matched,
+                        "variant": norm_var,
+                        "potions": norm_pot,
+                        "shark_value": float(shark_value),
+                        "notes": notes or "Resolved via Elvebredd Browser Bridge",
+                    }
+                )
+
+        self.upsert_cached_items(cache_entries, now=ref_now)
+        if learn_alias and cleaned_matched:
+            self.save_learned_alias(req_item, cleaned_matched, source="learned", now=ref_now)
+
         if item_key and item_key != canon_key:
             with self._lock, self._connect() as conn:
                 conn.execute(

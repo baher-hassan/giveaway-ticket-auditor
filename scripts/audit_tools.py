@@ -147,6 +147,9 @@ ITEM_ALIASES: dict[str, str] = {
     "fly_pot": "fly_a_pet_potion_forever",
     "fly_potion": "fly_a_pet_potion_forever",
     "fly_a_pet_potion": "fly_a_pet_potion_forever",
+    "classic_trading_stand": "classic_trade_stand",
+    "trading_stand": "classic_trade_stand",
+    "trade_stand": "classic_trade_stand",
 }
 
 TICKET_URL_RE = re.compile(r"/transcript/v1/(\d+)/(\d+)/([^/?#]+)")

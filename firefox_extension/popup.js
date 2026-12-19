@@ -57,13 +57,24 @@ function renderLog(entries = []) {
     const nameSpan = document.createElement("span");
     nameSpan.className = "log-name";
     const prefix = item.isSelfTest ? "[Test] " : "";
+    const matchedSuffix =
+      item.matched_name && item.matched_name.toLowerCase() !== String(item.item || "").toLowerCase()
+        ? ` → ${item.matched_name}`
+        : "";
     nameSpan.textContent = `${prefix}${item.item} (${item.variant} ${item.potions})`;
-    nameSpan.title = item.error ? `${nameSpan.textContent} — ${item.error}` : nameSpan.textContent;
+    nameSpan.title = item.error
+      ? `${nameSpan.textContent} — ${item.error}`
+      : `${nameSpan.textContent}${matchedSuffix}`;
 
     const valSpan = document.createElement("span");
     if (item.status === "ok") {
       valSpan.className = "log-val";
       valSpan.textContent = `${item.shark_value} Shark`;
+      if (matchedSuffix) valSpan.title = `Matched:${matchedSuffix}`;
+    } else if (item.status === "ambiguous") {
+      valSpan.className = "log-val";
+      valSpan.textContent = "Disambiguating...";
+      valSpan.title = "Sent top Elvebredd candidates to VPS Gemini for context match";
     } else {
       valSpan.className = "log-err";
       valSpan.textContent = "Error";
