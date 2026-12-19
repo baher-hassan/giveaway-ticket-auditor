@@ -1,0 +1,31 @@
+# Version control & local environments
+.git/
+.gitignore
+.venv/
+venv/
+.agents/
+
+# Secrets & runtime state (always bind-mounted at runtime, never baked into image)
+.env
+.env.*
+secrets/
+data/
+audits/
+reports/
+backups/
+queue.txt
+
+# Tests, docs, local helper scripts & caches
+tests/
+scripts/*.ps1
+*.md
+!guidelines.md
+!bot/prompts/*.md
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+tmp/
+*.tmp
+*.log

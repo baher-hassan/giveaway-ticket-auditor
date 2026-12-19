@@ -1,0 +1,29 @@
+services:
+  auditor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: giveaway-ticket-auditor
+    restart: unless-stopped
+    init: true
+    shm_size: "512mb"
+    stop_grace_period: 30s
+    env_file:
+      - .env
+    environment:
+      - PLAYWRIGHT_HEADLESS=true
+      - TZ=UTC
+      - PLAYWRIGHT_TIMEZONE_ID=UTC
+      - LOCAL_TIMEZONE_OFFSET_HOURS=0
+      - HEALTHCHECK_FILE=/tmp/giveaway-auditor-heartbeat
+    volumes:
+      - ./data:/app/data
+      - ./audits:/app/audits
+      - ./reports:/app/reports
+      - ./secrets:/app/secrets:ro
+      - ./backups:/app/backups
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

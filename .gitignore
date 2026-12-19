@@ -1,0 +1,28 @@
+# Environments & secrets (keep .gitkeep so Docker bind-mount dirs exist after git clone)
+.env
+.venv/
+venv/
+secrets/*
+!secrets/.gitkeep
+
+# Runtime data, audits, reports & backups (live VPS state — never tracked in Git)
+data/*
+!data/.gitkeep
+audits/*.json
+reports/*.md
+backups/*
+!backups/.gitkeep
+queue.txt
+
+# Python & tooling caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Temp / scratch files
+tmp/
+*.tmp
+*.log

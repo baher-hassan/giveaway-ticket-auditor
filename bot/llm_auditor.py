@@ -1,0 +1,348 @@
+"""Single-call Gemini Flash multimodal auditor with Free-Tier rate limiting."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from bot.config import BotConfig
+from bot.storage import AuditStore
+from bot.transcript_parser import ParsedTranscript
+
+logger = logging.getLogger(__name__)
+
+
+class DailyQuotaExceededError(RuntimeError):
+    """Raised when the configured Gemini Free-Tier daily request budget (RPD) is reached."""
+
+
+# --- Strict Pydantic Structured Output Schema ---
+
+
+class EvidenceQuote(BaseModel):
+    message_ref: str = Field(description="Transcript message reference such as 'M4' or 'M4 (Attachment 1)'.")
+    author: str = Field(description="Username of message author.")
+    quote: str = Field(description="Short verbatim quote or concise image description.")
+
+
+class ObservedItemExtract(BaseModel):
+    name: str
+    variant: Literal["Normal", "N", "M", "NA"] = "Normal"
+    potions: Literal["NP", "F", "R", "FR", "NA"] = "NP"
+    quantity: int = Field(default=1, ge=1)
+
+
+class ImageCheckExtract(BaseModel):
+    message_ref: str
+    status: Literal["VERIFIED", "EXPIRED_IMAGE", "UNREADABLE", "MISSING"]
+    proof_type: Literal["INVENTORY", "TRADE_HOLD", "PING_CONSENT", "HOUSE", "OTHER"]
+    observed_items: list[ObservedItemExtract] = Field(default_factory=list)
+    notes: str
+
+
+class PayoutItemExtract(BaseModel):
+    name: str
+    variant: Literal["Normal", "N", "M", "NA"] = "Normal"
+    potions: Literal["NP", "F", "R", "FR", "NA"] = "NP"
+    quantity: int = Field(default=1, ge=1)
+    unit_robux: float | None = None
+    unit_usd: float | None = None
+    house_item_count: int | None = None
+
+
+class WinnerPayoutExtract(BaseModel):
+    winner_index: int = Field(ge=1)
+    items: list[PayoutItemExtract] = Field(default_factory=list)
+
+
+class DonorExtract(BaseModel):
+    username: str
+    display_hint: str | None = None
+    level_evidence: Literal["not_visible", "<10", ">=10"] = "not_visible"
+    level_quote: str | None = None
+
+
+class FormDetailsExtract(BaseModel):
+    item_category: Literal[
+        "ADOPT_ME", "ROBUX", "HOUSE", "NITRO_OR_DISCORD_SHOP", "MIXED", "OTHER"
+    ] = "ADOPT_ME"
+    duration_minutes: float | None = None
+    claim_time_minutes: float | None = None
+    winner_count: int | None = None
+    bypasser_count: int | None = None
+    total_item_count: int | None = None
+    is_drawing: bool = False
+    requirements_summary: str | None = None
+
+
+class CloseoutExtract(BaseModel):
+    is_completed_payout: bool | None = None
+    gw_proofs_link: str | None = None
+    gw_proofs_posted_at: str | None = None
+    host_replied_after_proofs: bool | None = None
+    ticket_cancelled_without_launch: bool = False
+
+
+class StaffResponseGapExtract(BaseModel):
+    start_ref: str
+    end_ref: str
+    start_timestamp: str
+    end_timestamp: str
+    excused: bool = False
+    excuse_note: str | None = None
+    note: str | None = None
+
+
+class HoldProofExtract(BaseModel):
+    hold_proof_present: bool = False
+    hold_proof_expired: bool = False
+    hold_proof_note: str | None = None
+    evidence: list[EvidenceQuote] = Field(default_factory=list)
+
+
+class QualitativeRuleResult(BaseModel):
+    rule_id: Literal["R1", "R2", "R7", "R8", "R10", "R11", "R12", "R13"]
+    status: Literal["PASS", "FAIL", "UNCLEAR", "NOT_APPLICABLE", "NOT_VISIBLE_IN_TRANSCRIPT"]
+    evidence: list[EvidenceQuote] = Field(default_factory=list)
+    reason: str
+
+
+class TicketAIExtraction(BaseModel):
+    """Compact single-pass structured output from Gemini Flash."""
+
+    donor: DonorExtract
+    main_staff: list[str] = Field(
+        default_factory=list,
+        description="Main staff username(s) who reviewed, drafted, held, or launched the ticket.",
+    )
+    requested_type: Literal[
+        "DROP", "GIVEAWAY", "VIP_DROP", "VIP_GIVEAWAY", "STAFF_DROP", "STAFF_GIVEAWAY", "UNKNOWN"
+    ] = "UNKNOWN"
+    posted_link: str | None = None
+    is_robux_gift_card_or_pass: bool = False
+    form_details: FormDetailsExtract
+    per_winner_payouts: list[WinnerPayoutExtract] = Field(default_factory=list)
+    image_checks: list[ImageCheckExtract] = Field(default_factory=list)
+    hold_proof: HoldProofExtract = Field(default_factory=HoldProofExtract)
+    closeout: CloseoutExtract = Field(default_factory=CloseoutExtract)
+    staff_response_gaps: list[StaffResponseGapExtract] = Field(default_factory=list)
+    qualitative_rules: list[QualitativeRuleResult] = Field(default_factory=list)
+    short_summary_hint: str | None = None
+
+
+@dataclass
+class LLMCallResult:
+    extraction: TicketAIExtraction
+    tokens_in: int
+    tokens_out: int
+    model_used: str
+    escalated: bool = False
+
+
+class GeminiRateLimiter:
+    """Sliding-window RPM + SQLite RPD pacer to stay safely inside Gemini Free Tier."""
+
+    def __init__(self, store: AuditStore, *, rpm_limit: int, rpd_limit: int) -> None:
+        self.store = store
+        self.rpm_limit = max(1, rpm_limit)
+        self.rpd_limit = max(1, rpd_limit)
+        self._timestamps: deque[float] = deque()
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            daily = self.store.get_daily_api_usage()
+            if daily["requests_count"] >= self.rpd_limit:
+                raise DailyQuotaExceededError(
+                    f"Daily Gemini Free Tier limit reached ({daily['requests_count']}/{self.rpd_limit} requests today UTC)."
+                )
+
+            now = time.monotonic()
+            while self._timestamps and (now - self._timestamps[0]) >= 60.0:
+                self._timestamps.popleft()
+
+            if len(self._timestamps) >= self.rpm_limit:
+                sleep_for = 60.5 - (now - self._timestamps[0])
+                if sleep_for > 0:
+                    logger.info("Gemini RPM limit (%d/min) reached; pacing %.1fs", self.rpm_limit, sleep_for)
+                    await asyncio.sleep(sleep_for)
+                now = time.monotonic()
+                while self._timestamps and (now - self._timestamps[0]) >= 60.0:
+                    self._timestamps.popleft()
+
+            self._timestamps.append(time.monotonic())
+
+
+class GeminiAuditor:
+    """Runs a single compact multimodal Gemini call per ticket with optional Paid-Tier upgrades."""
+
+    def __init__(self, config: BotConfig, store: AuditStore) -> None:
+        self.config = config
+        self.store = store
+        self.rate_limiter = GeminiRateLimiter(
+            store,
+            rpm_limit=config.gemini_rpm_limit,
+            rpd_limit=config.gemini_rpd_limit,
+        )
+        self._client = None
+        self._rubric_text: str | None = None
+        self._cached_content_name: str | None = None
+
+    def _get_rubric(self) -> str:
+        if self._rubric_text is None:
+            self._rubric_text = self.config.rubric_path.read_text(encoding="utf-8")
+        return self._rubric_text
+
+    def _get_client(self):
+        if self._client is None:
+            from google import genai
+
+            self._client = genai.Client(api_key=self.config.gemini_api_key)
+        return self._client
+
+    def _build_contents(self, parsed: ParsedTranscript) -> list[object]:
+        from google.genai import types
+
+        parts: list[object] = [
+            "Audit the following Ticket Tool transcript and attached proof images strictly per the rubric.\n\n"
+            + parsed.compact_text
+        ]
+        for img in parsed.processed_images:
+            if img.status == "VERIFIED" and img.image_bytes:
+                parts.append(
+                    f"\n[Image attachment {img.message_ref} by {img.author} ({img.filename})]:"
+                )
+                parts.append(
+                    types.Part.from_bytes(
+                        data=img.image_bytes,
+                        mime_type=img.mime_type,
+                    )
+                )
+        return parts
+
+    async def _ensure_context_cache(self, model: str) -> str | None:
+        """Optional Paid-Tier Context Caching hook (disabled by default on Free Tier)."""
+        if not self.config.enable_context_cache:
+            return None
+        if self._cached_content_name:
+            return self._cached_content_name
+        try:
+            from google.genai import types
+
+            client = self._get_client()
+            cache = await client.aio.caches.create(
+                model=model,
+                config=types.CreateCachedContentConfig(
+                    system_instruction=self._get_rubric(),
+                    ttl="3600s",
+                ),
+            )
+            self._cached_content_name = cache.name
+            logger.info("Created Gemini Context Cache: %s", cache.name)
+            return self._cached_content_name
+        except Exception as exc:
+            logger.warning("Context caching unavailable (falling back to standard prompt): %s", exc)
+            return None
+
+    async def _call_model(
+        self,
+        model: str,
+        contents: list[object],
+    ) -> tuple[TicketAIExtraction, int, int]:
+        from google.genai import types
+
+        client = self._get_client()
+        cache_name = await self._ensure_context_cache(model)
+
+        gen_config = types.GenerateContentConfig(
+            system_instruction=None if cache_name else self._get_rubric(),
+            cached_content=cache_name,
+            response_mime_type="application/json",
+            response_schema=TicketAIExtraction,
+            temperature=0.1,
+        )
+
+        last_err: Exception | None = None
+        for attempt in range(1, 4):
+            await self.rate_limiter.acquire()
+            try:
+                response = await client.aio.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=gen_config,
+                )
+                usage = getattr(response, "usage_metadata", None)
+                tokens_in = int(getattr(usage, "prompt_token_count", 0) or 0)
+                tokens_out = int(getattr(usage, "candidates_token_count", 0) or 0)
+                self.store.record_api_usage(tokens_in=tokens_in, tokens_out=tokens_out, requests=1)
+
+                parsed_obj = getattr(response, "parsed", None)
+                if isinstance(parsed_obj, TicketAIExtraction):
+                    return parsed_obj, tokens_in, tokens_out
+
+                raw_text = (getattr(response, "text", None) or "").strip()
+                if not raw_text:
+                    raise ValueError("Gemini returned empty response text.")
+                return TicketAIExtraction.model_validate_json(raw_text), tokens_in, tokens_out
+
+            except DailyQuotaExceededError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc).lower()
+                is_transient = any(
+                    tok in msg for tok in ("429", "resource_exhausted", "503", "unavailable", "timeout")
+                )
+                if attempt < 3 and is_transient:
+                    delay = 4.0 * (2 ** (attempt - 1))
+                    logger.warning(
+                        "Transient Gemini error (attempt %d/3, retrying in %.1fs): %s",
+                        attempt,
+                        delay,
+                        exc,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+
+        raise RuntimeError(f"Gemini call failed after retries: {last_err}")
+
+    async def analyze_transcript(self, parsed: ParsedTranscript) -> LLMCallResult:
+        """Run single-pass Gemini Flash analysis (plus optional escalation if configured)."""
+        contents = self._build_contents(parsed)
+        model = self.config.gemini_model
+        extraction, tin, tout = await self._call_model(model, contents)
+
+        escalated = False
+        esc_model = self.config.gemini_escalation_model
+        if esc_model and esc_model != model:
+            needs_escalation = any(
+                r.status in {"FAIL", "UNCLEAR"} for r in extraction.qualitative_rules
+            )
+            if needs_escalation:
+                logger.info(
+                    "Escalating ticket %s from %s -> %s for qualitative verification",
+                    parsed.channel_id,
+                    model,
+                    esc_model,
+                )
+                ext2, tin2, tout2 = await self._call_model(esc_model, contents)
+                extraction = ext2
+                tin += tin2
+                tout += tout2
+                model = esc_model
+                escalated = True
+
+        return LLMCallResult(
+            extraction=extraction,
+            tokens_in=tin,
+            tokens_out=tout,
+            model_used=model,
+            escalated=escalated,
+        )
