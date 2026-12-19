@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -10,7 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from bot.config import BotConfig
-from bot.elvebredd_client import ElvebreddClient, canonical_search_name
+from bot.elvebredd_client import (
+    ElvebreddClient,
+    ElvebreddPricePendingError,
+    canonical_search_name,
+)
 from bot.llm_auditor import GeminiAuditor, LLMCallResult, TicketAIExtraction
 from bot.storage import AuditStore
 from bot.ticket_fetcher import FetchedTranscript, TicketFetcher
@@ -64,6 +69,13 @@ def _normalize_payouts(
                 "potions": item.potions,
                 "quantity": item.quantity,
             }
+            if extraction.form_details.item_category in {"ADOPT_ME", "MIXED"}:
+                norm_var = audit_tools.canonicalize_variant(item.variant)
+                norm_pot = audit_tools.canonicalize_potions(item.potions)
+                lookup_key = audit_tools.normalize_item_key(canon_name, norm_var, norm_pot)
+                cached = cache_map.get(lookup_key)
+                if cached and cached.get("shark_value") is not None:
+                    entry["unit_shark_value"] = float(cached["shark_value"])
             if item.unit_robux is not None:
                 entry["unit_robux"] = item.unit_robux
             if item.unit_usd is not None:
@@ -246,6 +258,9 @@ def _build_compact_payload(
         "timezone_offset_hours": config.local_timezone_offset_hours,
         "auditor_stage": "stage2-discord-bot",
     }
+    frost_entry = (resolved_cache or {}).get("frost_dragon|Normal|FR")
+    if frost_entry and frost_entry.get("shark_value") is not None:
+        payload["frost_dragon_shark_value"] = float(frost_entry["shark_value"])
     return payload
 
 
@@ -266,6 +281,17 @@ class AuditPipeline:
         self.fetcher = fetcher
         self.elvebredd = elvebredd
         self.llm = llm
+        self._record_lock = asyncio.Lock()
+        # In-memory staged extractions for `price_pending` tickets so resuming skips repeat Playwright + Gemini calls
+        self._staged_extractions: dict[str, tuple[ParsedTranscript, LLMCallResult]] = {}
+
+    def _stage_extraction(
+        self, channel_id: str, parsed: ParsedTranscript, llm_res: LLMCallResult
+    ) -> None:
+        if len(self._staged_extractions) >= 50 and channel_id not in self._staged_extractions:
+            oldest_key = next(iter(self._staged_extractions))
+            self._staged_extractions.pop(oldest_key, None)
+        self._staged_extractions[channel_id] = (parsed, llm_res)
 
     async def run_ticket(
         self,
@@ -275,28 +301,38 @@ class AuditPipeline:
     ) -> AuditRunResult:
         """Execute a complete audit for one ticket URL or local HTML transcript."""
         t0 = time.monotonic()
+        channel_id = audit_tools.parse_ticket_url(url)["channel_id"]
 
         try:
-            # 1. Fetch HTML + proof images (0 AI tokens)
-            fetched: FetchedTranscript
-            if html_path is not None and html_path.exists():
-                fetched = await self.fetcher.fetch_from_html_file(html_path, url)
-            else:
-                fetched = await self.fetcher.fetch_from_tickettool(url)
-
-            # 2. Parse HTML deterministically + resize proof images (0 AI tokens)
-            parsed = parse_transcript(fetched)
-            if not parsed.messages:
-                raise ValueError(
-                    f"Parsed 0 messages from transcript {parsed.channel_id}. "
-                    "Ticket Tool HTML layout may have changed or page did not finish rendering."
+            staged = self._staged_extractions.get(channel_id)
+            if staged is not None:
+                parsed, llm_res = staged
+                logger.info(
+                    "Resuming staged extraction for %s (skipping repeat Playwright & Gemini call).",
+                    channel_id,
                 )
+            else:
+                # 1. Fetch HTML + proof images (0 AI tokens)
+                fetched: FetchedTranscript
+                if html_path is not None and html_path.exists():
+                    fetched = await self.fetcher.fetch_from_html_file(html_path, url)
+                else:
+                    fetched = await self.fetcher.fetch_from_tickettool(url)
 
-            # 3. Single compact multimodal Gemini Flash call
-            llm_res: LLMCallResult = await self.llm.analyze_transcript(parsed)
+                # 2. Parse HTML deterministically + resize proof images off the event loop (0 AI tokens)
+                parsed = await asyncio.to_thread(parse_transcript, fetched)
+                if not parsed.messages:
+                    raise ValueError(
+                        f"Parsed 0 messages from transcript {parsed.channel_id}. "
+                        "Ticket Tool HTML layout may have changed or page did not finish rendering."
+                    )
+
+                # 3. Single compact multimodal Gemini Flash call
+                llm_res = await self.llm.analyze_transcript(parsed)
+
             extraction = llm_res.extraction
 
-            # 4. Resolve Adopt Me Shark values + FR Frost Dragon baseline via cache/Playwright
+            # 4. Resolve Adopt Me Shark values + FR Frost Dragon baseline via cache / Browser Bridge / Playwright
             resolved_cache: dict[str, dict[str, Any]] = {}
             if extraction.form_details.item_category in {"ADOPT_ME", "MIXED"}:
                 adopt_items = [
@@ -309,23 +345,32 @@ class AuditPipeline:
                     for item in wp.items
                     if item.name.strip()
                 ]
-                resolved_cache = await self.elvebredd.resolve_items(
-                    adopt_items, include_frost_baseline=True
-                )
+                try:
+                    resolved_cache = await self.elvebredd.resolve_items(
+                        adopt_items, include_frost_baseline=True
+                    )
+                except ElvebreddPricePendingError:
+                    self._stage_extraction(channel_id, parsed, llm_res)
+                    raise
 
-            # 5. Assemble deterministic audit record via scripts/audit_tools.py
+            # Prices resolved; clear any in-memory staging for this ticket
+            self._staged_extractions.pop(channel_id, None)
+
+            # 5. Assemble deterministic audit record via scripts/audit_tools.py (locked + off event loop)
             compact_payload = _build_compact_payload(
                 parsed=parsed,
                 extraction=extraction,
                 config=self.config,
                 resolved_cache=resolved_cache,
             )
-            build_res = audit_tools.build_and_record(
-                compact_payload,
-                audits_dir=self.config.audits_dir,
-                index_file=self.config.audit_index_path,
-                cache_file=self.config.elvebredd_cache_path,
-            )
+            async with self._record_lock:
+                build_res = await asyncio.to_thread(
+                    audit_tools.build_and_record,
+                    compact_payload,
+                    audits_dir=self.config.audits_dir,
+                    index_file=self.config.audit_index_path,
+                    cache_file=self.config.elvebredd_cache_path,
+                )
 
             # 6. If >24h ticket triggers Value Updates fluctuation check, inspect & re-record note
             if build_res.get("needs_value_updates_check"):
@@ -342,12 +387,14 @@ class AuditPipeline:
                     "checked": bool(vu_info.get("checked")),
                     "historical_notes": vu_info.get("historical_notes"),
                 }
-                build_res = audit_tools.build_and_record(
-                    compact_payload,
-                    audits_dir=self.config.audits_dir,
-                    index_file=self.config.audit_index_path,
-                    cache_file=self.config.elvebredd_cache_path,
-                )
+                async with self._record_lock:
+                    build_res = await asyncio.to_thread(
+                        audit_tools.build_and_record,
+                        compact_payload,
+                        audits_dir=self.config.audits_dir,
+                        index_file=self.config.audit_index_path,
+                        cache_file=self.config.elvebredd_cache_path,
+                    )
 
             json_path = Path(build_res["audit_file"])
             record = json.loads(json_path.read_text(encoding="utf-8"))

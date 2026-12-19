@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import html as html_lib
 import logging
 import re
 from dataclasses import dataclass, field
@@ -28,29 +30,44 @@ _IMAGE_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_INSPECT_IMAGES_JS = """
-() => {
-  const skipParts = ['/avatars/', '/emojis/', '/icons/', '/role-icons/', '/embed/avatars/', 'twemoji.maxcdn.com'];
-  const results = [];
-  const seen = new Set();
-  for (const img of document.querySelectorAll('img')) {
-    const src = img.currentSrc || img.getAttribute('src') || '';
-    if (!src || seen.has(src)) continue;
-    const lower = src.toLowerCase();
-    if (skipParts.some(p => lower.includes(p))) continue;
-    const cls = (img.className || '').toString().toLowerCase();
-    if (cls.includes('avatar') || cls.includes('emoji') || cls.includes('icon')) continue;
-    seen.add(src);
-    results.push({
-      src,
-      complete: Boolean(img.complete),
-      naturalWidth: Number(img.naturalWidth || 0),
-      naturalHeight: Number(img.naturalHeight || 0),
-    });
-  }
-  return results;
-}
-"""
+_IMG_SRC_RE = re.compile(r"<img\b[^>]*\bsrc=[\"']([^\"']+)[\"']", re.IGNORECASE)
+
+_SKIP_IMG_SUBSTRINGS = (
+    "/avatars/",
+    "/emojis/",
+    "/icons/",
+    "/role-icons/",
+    "/embed/avatars/",
+    "twemoji.maxcdn.com",
+)
+
+
+def _extract_attachment_image_urls(html: str, *, limit: int = 25) -> list[str]:
+    """Extract unique non-avatar/non-emoji attachment image URLs directly from transcript HTML."""
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_url: str) -> None:
+        url = html_lib.unescape(raw_url).strip()
+        if not url or url in seen or not url.lower().startswith(("http://", "https://")):
+            return
+        lower = url.lower()
+        if any(skip in lower for skip in _SKIP_IMG_SUBSTRINGS):
+            return
+        seen.add(url)
+        urls.append(url)
+
+    for match in _IMAGE_URL_RE.findall(html):
+        _add(match)
+        if len(urls) >= limit:
+            return urls
+
+    for src in _IMG_SRC_RE.findall(html):
+        _add(src)
+        if len(urls) >= limit:
+            return urls
+
+    return urls
 
 
 class TicketToolAuthExpiredError(RuntimeError):
@@ -103,18 +120,99 @@ class TicketFetcher:
 
     def __init__(self, browser_manager: BrowserManager) -> None:
         self.browser_manager = browser_manager
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=15.0,
+                follow_redirects=True,
+                limits=httpx.Limits(max_connections=12, max_keepalive_connections=6),
+            )
+        return self._http_client
+
+    async def close(self) -> None:
+        """Close the shared pooled httpx client."""
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+
+    async def _download_images_parallel(
+        self,
+        urls: list[str],
+        *,
+        max_concurrency: int = 6,
+        context: Any | None = None,
+    ) -> dict[str, DownloadedAttachment]:
+        """Download attachment images once in parallel with bounded concurrency."""
+        unique_urls = list(dict.fromkeys(u for u in urls if u))
+        if not unique_urls:
+            return {}
+
+        sem = asyncio.Semaphore(max(1, max_concurrency))
+        client = self._get_http_client()
+
+        async def _fetch_one(img_url: str) -> tuple[str, DownloadedAttachment]:
+            async with sem:
+                host = urlparse(img_url).netloc.lower()
+                if context is not None and "tickettool.xyz" in host:
+                    return img_url, await self._download_via_playwright_context(context, img_url)
+                return img_url, await self._download_via_httpx(client, img_url)
+
+        results = await asyncio.gather(*(_fetch_one(u) for u in unique_urls))
+        return {url: att for url, att in results}
+
+    async def _download_via_playwright_context(
+        self, context: Any, img_url: str
+    ) -> DownloadedAttachment:
+        filename = _filename_from_url(img_url)
+        try:
+            api_resp = await context.request.get(img_url, timeout=15_000)
+            if api_resp.status in {403, 404, 410}:
+                return DownloadedAttachment(
+                    url=img_url,
+                    filename=filename,
+                    status="EXPIRED_IMAGE",
+                    error=f"HTTP {api_resp.status}",
+                )
+            if api_resp.status >= 400:
+                return DownloadedAttachment(
+                    url=img_url,
+                    filename=filename,
+                    status="UNREADABLE",
+                    error=f"HTTP {api_resp.status}",
+                )
+            ct = api_resp.headers.get("content-type", "")
+            body = await api_resp.body()
+            if not _is_probable_image(img_url, ct) or not body:
+                return DownloadedAttachment(
+                    url=img_url,
+                    filename=filename,
+                    status="UNREADABLE",
+                    content_type=ct,
+                    error="Non-image payload",
+                )
+            return DownloadedAttachment(
+                url=img_url,
+                filename=filename,
+                status="VERIFIED",
+                content_type=ct,
+                data=body,
+            )
+        except Exception as exc:
+            return DownloadedAttachment(
+                url=img_url,
+                filename=filename,
+                status="UNREADABLE",
+                error=str(exc),
+            )
 
     async def fetch_from_html_file(self, html_path: Path, url: str) -> FetchedTranscript:
         """Load a direct Discord .html transcript attachment without needing Ticket Tool auth."""
         parsed = audit_tools.parse_ticket_url(url)
         html = html_path.read_text(encoding="utf-8", errors="replace")
-        image_urls = list(dict.fromkeys(_IMAGE_URL_RE.findall(html)))
-        attachments: dict[str, DownloadedAttachment] = {}
-
-        if image_urls:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                for img_url in image_urls[:25]:
-                    attachments[img_url] = await self._download_via_httpx(client, img_url)
+        image_urls = _extract_attachment_image_urls(html, limit=25)
+        attachments = await self._download_images_parallel(image_urls)
 
         return FetchedTranscript(
             url=parsed["url"],
@@ -189,9 +287,9 @@ class TicketFetcher:
                 logger.info("Fetching Ticket Tool transcript: %s", parsed["channel_id"])
                 await page.goto(parsed["url"], wait_until="domcontentloaded", timeout=35_000)
 
-                # Wait explicitly for the api.tickettool.xyz transcript iframe (or login prompt after hydration)
+                # Wait explicitly for the api.tickettool.xyz transcript iframe (fast 100ms polling)
                 target_frame = None
-                for attempt in range(30):  # up to ~15s total
+                for attempt in range(150):  # up to ~15s total
                     for frame in page.frames:
                         if "api.tickettool.xyz" in frame.url.lower():
                             target_frame = frame
@@ -199,8 +297,8 @@ class TicketFetcher:
                     if target_frame is not None:
                         break
 
-                    # Wait at least 4s for Ticket Tool's SPA to validate cookies before assuming login is required
-                    if attempt >= 8:
+                    # Wait at least 2.5s for Ticket Tool's SPA to validate cookies before assuming login is required
+                    if attempt >= 25 and attempt % 5 == 0:
                         page_url_lower = page.url.lower()
                         body_preview = ""
                         try:
@@ -212,7 +310,7 @@ class TicketFetcher:
                                 "Ticket Tool session expired ('Login Required'). "
                                 "Refresh cookies via `scripts/push-auth.ps1` (or `python -m bot.auth_login`)."
                             )
-                    await page.wait_for_timeout(500)
+                    await page.wait_for_timeout(100)
 
                 if target_frame is None:
                     # Final check for login state before falling back to main frame
@@ -228,89 +326,22 @@ class TicketFetcher:
                     target_frame = page.main_frame
 
                 try:
-                    await target_frame.wait_for_selector(".chatlog__message-group, discord-message", timeout=10_000)
+                    await target_frame.wait_for_selector(".chatlog__message-group, discord-message", timeout=8_000)
                 except Exception:
                     pass
 
                 try:
-                    await target_frame.wait_for_load_state("networkidle", timeout=10_000)
+                    await target_frame.wait_for_load_state("domcontentloaded", timeout=3_000)
                 except Exception:
-                    # Expired Discord CDN images can delay networkidle; proceed after DOM is ready
-                    await page.wait_for_timeout(1_000)
+                    pass
 
                 html = await target_frame.content()
-                img_infos: list[dict[str, Any]] = []
-                try:
-                    img_infos = await target_frame.evaluate(_INSPECT_IMAGES_JS)
-                except Exception as exc:
-                    logger.warning("Could not evaluate image status inside iframe: %s", exc)
-
-                attachments: dict[str, DownloadedAttachment] = {}
-                for info in img_infos[:25]:
-                    src = str(info.get("src") or "").strip()
-                    if not src:
-                        continue
-                    filename = _filename_from_url(src)
-                    natural_w = int(info.get("naturalWidth") or 0)
-                    natural_h = int(info.get("naturalHeight") or 0)
-                    complete = bool(info.get("complete"))
-
-                    if complete and natural_w == 0:
-                        attachments[src] = DownloadedAttachment(
-                            url=src,
-                            filename=filename,
-                            status="EXPIRED_IMAGE",
-                            width=0,
-                            height=0,
-                            error="Image failed to render (naturalWidth=0 / likely Discord CDN expired)",
-                        )
-                        continue
-
-                    try:
-                        api_resp = await context.request.get(src, timeout=15_000)
-                        if api_resp.status in {403, 404, 410}:
-                            attachments[src] = DownloadedAttachment(
-                                url=src,
-                                filename=filename,
-                                status="EXPIRED_IMAGE",
-                                error=f"HTTP {api_resp.status}",
-                            )
-                            continue
-                        if api_resp.status >= 400:
-                            attachments[src] = DownloadedAttachment(
-                                url=src,
-                                filename=filename,
-                                status="UNREADABLE",
-                                error=f"HTTP {api_resp.status}",
-                            )
-                            continue
-                        ct = api_resp.headers.get("content-type", "")
-                        body = await api_resp.body()
-                        if not _is_probable_image(src, ct) or not body:
-                            attachments[src] = DownloadedAttachment(
-                                url=src,
-                                filename=filename,
-                                status="UNREADABLE",
-                                content_type=ct,
-                                error="Non-image payload",
-                            )
-                            continue
-                        attachments[src] = DownloadedAttachment(
-                            url=src,
-                            filename=filename,
-                            status="VERIFIED",
-                            content_type=ct,
-                            data=body,
-                            width=natural_w or None,
-                            height=natural_h or None,
-                        )
-                    except Exception as exc:
-                        attachments[src] = DownloadedAttachment(
-                            url=src,
-                            filename=filename,
-                            status="UNREADABLE",
-                            error=str(exc),
-                        )
+                image_urls = _extract_attachment_image_urls(html, limit=25)
+                attachments = await self._download_images_parallel(
+                    image_urls,
+                    max_concurrency=6,
+                    context=context,
+                )
 
                 return FetchedTranscript(
                     url=parsed["url"],

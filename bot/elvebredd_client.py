@@ -1,16 +1,42 @@
-"""Elvebredd Shark/Frost valuation resolver with SQLite/JSON cache + Playwright fallback."""
+"""Elvebredd Shark/Frost valuation resolver with SQLite/JSON cache, Browser Bridge, and Playwright fallback."""
 
 from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bot.browser_manager import BrowserManager
 from bot.storage import AuditStore
 from scripts import audit_tools
 
+if TYPE_CHECKING:
+    from bot.price_bridge import PriceBridgeServer
+
 logger = logging.getLogger(__name__)
+
+
+class ElvebreddPricePendingError(RuntimeError):
+    """Raised when required Elvebredd prices are missing and awaiting browser-bridge resolution."""
+
+    def __init__(
+        self,
+        missing_items: list[dict[str, str]],
+        *,
+        bridge_online: bool = False,
+        bridge_connected: bool = False,
+        message: str | None = None,
+    ) -> None:
+        self.missing_items = list(missing_items)
+        self.bridge_online = bridge_online
+        self.bridge_connected = bridge_connected
+        labels = ", ".join(
+            f"{m['item']} ({m['variant']} {m['potions']})" for m in self.missing_items
+        )
+        super().__init__(
+            message
+            or f"Awaiting Elvebredd Shark prices via browser bridge for: {labels}"
+        )
 
 _SEARCH_ALIASES: dict[str, str] = {
     "ride pot": "Ride A Pet Potion Forever",
@@ -38,20 +64,36 @@ def canonical_search_name(item_name: str) -> str:
 
 
 class ElvebreddClient:
-    """Resolves Adopt Me Shark values from local cache first, then headless Playwright."""
+    """Resolves Adopt Me Shark values from local cache, Browser Bridge, or headless Playwright."""
 
-    def __init__(self, store: AuditStore, browser_manager: BrowserManager) -> None:
+    def __init__(
+        self,
+        store: AuditStore,
+        browser_manager: BrowserManager,
+        *,
+        price_bridge: PriceBridgeServer | None = None,
+        bridge_wait_seconds: float = 45.0,
+        boundary_ttl_hours: int = 24,
+        stable_ttl_hours: int = 72,
+    ) -> None:
         self.store = store
         self.browser_manager = browser_manager
+        self.price_bridge = price_bridge
+        self.bridge_wait_seconds = max(0.0, float(bridge_wait_seconds))
+        self.boundary_ttl_hours = int(boundary_ttl_hours)
+        self.stable_ttl_hours = int(stable_ttl_hours)
 
     async def resolve_items(
         self,
         items: list[dict[str, Any]],
         *,
-        ttl_hours: int = 24,
+        ttl_hours: int | None = None,
+        stable_ttl_hours: int | None = None,
         include_frost_baseline: bool = True,
     ) -> dict[str, dict[str, Any]]:
         """Ensure all requested Adopt Me items (+ FR Frost Dragon) are freshly cached."""
+        b_ttl = self.boundary_ttl_hours if ttl_hours is None else int(ttl_hours)
+        s_ttl = self.stable_ttl_hours if stable_ttl_hours is None else int(stable_ttl_hours)
         requested: list[dict[str, str]] = []
         seen_keys: set[str] = set()
 
@@ -88,17 +130,29 @@ class ElvebreddClient:
         resolved: dict[str, dict[str, Any]] = {}
         misses: list[dict[str, str]] = []
 
+        # Resolve Frost Dragon (Normal FR) first at strict boundary TTL so its value informs Frost bands
+        frost_shark_value: float | None = None
+        frost_lookup = self.store.get_cached_item(
+            "Frost Dragon", "Normal", "FR", ttl_hours=b_ttl
+        )
+        if frost_lookup["status"] == "HIT" and frost_lookup["entry"] is not None:
+            frost_shark_value = float(frost_lookup["entry"]["shark_value"])
+
         for req in requested:
             lookup = self.store.get_cached_item(
                 req["item"],
                 req["variant"],
                 req["potions"],
-                ttl_hours=ttl_hours,
+                ttl_hours=b_ttl,
+                stable_ttl_hours=s_ttl,
+                frost_shark_value=frost_shark_value,
             )
             if lookup["status"] == "HIT" and lookup["entry"] is not None:
                 hit_entry = {**lookup["entry"], "source": "cache"}
                 resolved[req["key"]] = hit_entry
                 resolved[lookup["key"]] = hit_entry
+                if req["key"] == "frost_dragon|Normal|FR":
+                    frost_shark_value = float(hit_entry["shark_value"])
             else:
                 misses.append(req)
 
@@ -106,6 +160,39 @@ class ElvebreddClient:
             return resolved
 
         logger.info("Elvebredd cache misses (%d): %s", len(misses), [m["key"] for m in misses])
+
+        if self.price_bridge is not None:
+            self.store.enqueue_price_requests(misses)
+            await self.price_bridge.push_pending_jobs(limit=max(8, len(misses)))
+            if self.price_bridge.is_ready_for_lookups and self.bridge_wait_seconds > 0:
+                wait_s = max(self.bridge_wait_seconds, 12.0 * len(misses))
+                logger.info(
+                    "Waiting up to %.0fs for connected Elvebredd Firefox extension to resolve %d item(s)...",
+                    wait_s,
+                    len(misses),
+                )
+                bridged, still_missing = await self.price_bridge.wait_for_items(
+                    misses,
+                    ttl_hours=b_ttl,
+                    stable_ttl_hours=s_ttl,
+                    frost_shark_value=frost_shark_value,
+                    timeout_seconds=wait_s,
+                )
+                resolved.update(bridged)
+                if not still_missing:
+                    return resolved
+                raise ElvebreddPricePendingError(
+                    still_missing,
+                    bridge_online=self.price_bridge.is_ready_for_lookups,
+                    bridge_connected=self.price_bridge.is_connected,
+                )
+
+            raise ElvebreddPricePendingError(
+                misses,
+                bridge_online=self.price_bridge.is_ready_for_lookups,
+                bridge_connected=self.price_bridge.is_connected,
+            )
+
         fetched_entries = await self._scrape_items_playwright(misses)
         if fetched_entries:
             self.store.upsert_cached_items(fetched_entries)
@@ -201,10 +288,14 @@ class ElvebreddClient:
     async def _ensure_shark_mode(self, page: Any) -> None:
         """Click Shark toggle if Elvebredd is currently in Frost mode."""
         try:
-            shark_btn = page.get_by_role("button", name=re.compile(r"^shark$", re.I)).first
+            shark_btn = page.locator('button[data-option-index="0"]').first
+            if await shark_btn.count() == 0:
+                shark_btn = page.get_by_role("button", name=re.compile(r"^shark$", re.I)).first
             if await shark_btn.count() > 0:
-                await shark_btn.click(timeout=2_500)
-                await page.wait_for_timeout(300)
+                pressed = await shark_btn.get_attribute("aria-pressed")
+                if pressed != "true":
+                    await shark_btn.click(timeout=2_500)
+                    await page.wait_for_timeout(300)
         except Exception:
             pass
 
@@ -217,61 +308,54 @@ class ElvebreddClient:
         potions: str,
     ) -> float | None:
         """Search one item on the Elvebredd calculator, toggle variant/potions, and read its Shark value."""
-        # Open the add-item modal if search input is not already visible
-        search_input = page.locator(
-            'input[placeholder*="Search" i], input[type="search"]'
-        ).first
+        search_input = page.locator('input[type="search"][name="pets-menu-search"]').first
         if await search_input.count() == 0 or not await search_input.is_visible():
-            add_slot = page.locator(
-                'button:has-text("+"), [aria-label*="Add" i], .add-pet, .plus-button'
-            ).first
+            add_slot = page.get_by_role("button", name="Add Pets Button").first
             if await add_slot.count() > 0:
                 await add_slot.click(timeout=3_000)
                 await page.wait_for_timeout(400)
 
-        search_input = page.locator(
-            'input[placeholder*="Search" i], input[type="search"]'
-        ).first
+        search_input = page.locator('input[type="search"][name="pets-menu-search"]').first
         if await search_input.count() == 0:
             return None
+
+        # Set desired variant (D/N/M) and potion (F/R) toggles inside the picker modal
+        target_variant_attr = "D" if variant == "Normal" else variant
+        await self._set_data_attribute_toggle(page, target_variant_attr, desired=True)
+        await self._set_data_attribute_toggle(page, "F", desired=potions in {"F", "FR"})
+        await self._set_data_attribute_toggle(page, "R", desired=potions in {"R", "FR"})
 
         await search_input.fill("")
         await search_input.fill(item)
         await page.wait_for_timeout(600)
 
-        # Toggle Neon / Mega and Fly / Ride filters inside modal before selecting if buttons exist
-        modal = page.locator('[role="dialog"], .modal, .search-modal').first
-        scope = modal if await modal.count() > 0 else page
-
-        if variant == "N":
-            await self._click_badge_if_present(scope, r"^N$|^Neon$")
-        elif variant == "M":
-            await self._click_badge_if_present(scope, r"^M$|^Mega$")
-
-        if potions in {"F", "FR"}:
-            await self._click_badge_if_present(scope, r"^F$|^Fly$")
-        if potions in {"R", "FR"}:
-            await self._click_badge_if_present(scope, r"^R$|^Ride$")
-
-        # Click the matching item tile (exact text match preferred)
-        item_locator = scope.get_by_text(item, exact=True).first
+        # Match exact img[alt] inside div.pet (preferring data-type="pets" over pet wear)
+        escaped = item.replace('"', '\\"')
+        item_locator = page.locator(f'div[role="grid"] div.pet[data-type="pets"]:has(img[alt="{escaped}"])').first
         if await item_locator.count() == 0:
-            item_locator = scope.get_by_text(re.compile(re.escape(item), re.I)).first
+            item_locator = page.locator(f'div[role="grid"] div.pet:has(img[alt="{escaped}"])').first
         if await item_locator.count() == 0:
             return None
 
         await item_locator.click(timeout=3_000)
         await page.wait_for_timeout(500)
 
-        # Read left-side total value displayed on the calculator
         val = await self._read_calculator_value(page)
 
-        # Clear/reset for the next item in the batch
-        clear_btn = page.get_by_role("button", name=re.compile(r"clear|reset", re.I)).first
-        if await clear_btn.count() > 0:
+        # Close picker modal and click the added offer button to reset back to 0
+        close_btn = page.locator('[aria-label="Close PetsMenu"]').first
+        if await close_btn.count() > 0:
             try:
-                await clear_btn.click(timeout=2_000)
-                await page.wait_for_timeout(300)
+                await close_btn.click(timeout=2_000)
+                await page.wait_for_timeout(250)
+            except Exception:
+                pass
+
+        added_btn = page.locator(f'button[data-value][data-name="{escaped}"]').last
+        if await added_btn.count() > 0:
+            try:
+                await added_btn.click(timeout=2_000)
+                await page.wait_for_timeout(250)
             except Exception:
                 pass
         else:
@@ -280,12 +364,14 @@ class ElvebreddClient:
 
         return val
 
-    async def _click_badge_if_present(self, scope: Any, pattern: str) -> None:
+    async def _set_data_attribute_toggle(self, page: Any, attr: str, *, desired: bool) -> None:
         try:
-            btn = scope.get_by_role("button", name=re.compile(pattern, re.I)).first
-            if await btn.count() > 0 and await btn.is_visible():
-                await btn.click(timeout=1_500)
-                await scope.page.wait_for_timeout(150)
+            toggle = page.locator(f'div[data-attribute="{attr}"]').first
+            if await toggle.count() > 0 and await toggle.is_visible():
+                selected = (await toggle.get_attribute("data-selected")) == "true"
+                if selected != desired:
+                    await toggle.click(timeout=1_500)
+                    await page.wait_for_timeout(150)
         except Exception:
             pass
 
@@ -293,20 +379,18 @@ class ElvebreddClient:
         """Extract the active left-side Shark numeric total from Elvebredd's DOM."""
         js = """
         () => {
-          const selectors = [
-            '[data-testid*="value"]',
-            '[class*="offerValue"]',
-            '[class*="totalValue"]',
-            '[class*="sharkValue"]',
-            '[class*="value-display"]',
-            '[class*="your-offer"] [class*="value"]',
-          ];
-          for (const sel of selectors) {
-            for (const el of document.querySelectorAll(sel)) {
-              const txt = (el.textContent || '').trim();
-              if (/^\\d+(?:\\.\\d+)?$/.test(txt) && Number(txt) > 0) {
-                return Number(txt);
-              }
+          const el = document.querySelector('#calculatorYourOfferValue');
+          if (el) {
+            const txt = (el.textContent || '').trim().replace(/,/g, '');
+            if (/^\\d+(?:\\.\\d+)?$/.test(txt) && Number(txt) >= 0) {
+              return Number(txt);
+            }
+          }
+          const added = document.querySelectorAll('button[data-value][data-name]');
+          if (added.length > 0) {
+            const raw = added[added.length - 1].getAttribute('data-value');
+            if (raw !== null && /^\\d+(?:\\.\\d+)?$/.test(raw.trim())) {
+              return Number(raw.trim());
             }
           }
           return null;
@@ -314,19 +398,8 @@ class ElvebreddClient:
         """
         try:
             direct = await page.evaluate(js)
-            if isinstance(direct, (int, float)) and direct > 0:
+            if isinstance(direct, (int, float)) and direct >= 0:
                 return float(direct)
-        except Exception:
-            pass
-
-        # Fallback: scan visible numeric text near "Your Offer"
-        try:
-            offer_text = await page.locator("body").inner_text(timeout=3_000)
-            match = re.search(r"(?:your offer|offer)\s*[:\n]?\s*(\d+(?:\.\d+)?)", offer_text, re.I)
-            if match:
-                val = float(match.group(1))
-                if val > 0:
-                    return val
         except Exception:
             pass
         return None
@@ -347,6 +420,14 @@ class ElvebreddClient:
                 for h in local_hits[:5]
             )
             return {"checked": True, "source": "local_db", "historical_notes": summary}
+
+        # Skip Cloudflare-blocked headless VPS scrape when Firefox Price Bridge is active
+        if self.price_bridge is not None:
+            return {
+                "checked": False,
+                "source": "skipped_price_bridge_mode",
+                "historical_notes": "Skipped headless elvebredd.com/value-updates scrape (blocked on VPS; local history empty).",
+            }
 
         # Lightweight live fallback on https://elvebredd.com/value-updates
         lock = await self.browser_manager.acquire_elvebredd_slot()

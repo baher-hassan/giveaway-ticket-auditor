@@ -260,13 +260,22 @@ class GeminiAuditor:
         client = self._get_client()
         cache_name = await self._ensure_context_cache(model)
 
-        gen_config = types.GenerateContentConfig(
-            system_instruction=None if cache_name else self._get_rubric(),
-            cached_content=cache_name,
-            response_mime_type="application/json",
-            response_schema=TicketAIExtraction,
-            temperature=0.1,
-        )
+        thinking_cfg = None
+        if self.config.gemini_thinking_budget >= 0 and hasattr(types, "ThinkingConfig"):
+            thinking_cfg = types.ThinkingConfig(
+                thinking_budget=int(self.config.gemini_thinking_budget)
+            )
+
+        gen_config_kwargs: dict[str, object] = {
+            "system_instruction": None if cache_name else self._get_rubric(),
+            "cached_content": cache_name,
+            "response_mime_type": "application/json",
+            "response_schema": TicketAIExtraction,
+            "temperature": 0.1,
+        }
+        if thinking_cfg is not None:
+            gen_config_kwargs["thinking_config"] = thinking_cfg
+        gen_config = types.GenerateContentConfig(**gen_config_kwargs)
 
         last_err: Exception | None = None
         for attempt in range(1, 4):

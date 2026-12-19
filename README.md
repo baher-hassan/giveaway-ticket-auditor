@@ -18,14 +18,16 @@ giveaway-ticket-auditor/
 │   ├── browser_manager.py                  # Shared Playwright Chromium + per-domain rate limits
 │   ├── config.py                           # Typed .env config loader
 │   ├── discord_bot.py                      # User-App context menu, slash commands & #queue watcher
-│   ├── elvebredd_client.py                 # Cache-first Elvebredd Shark/Value-Updates resolver
+│   ├── elvebredd_client.py                 # Cache-first Elvebredd Shark/Value-Updates + Browser Bridge resolver
 │   ├── embeds.py                           # Color-coded embeds & flagged-ticket thread chunks
 │   ├── llm_auditor.py                      # 1-call Gemini Flash client + Free-Tier RPM/RPD limiter
 │   ├── pipeline.py                         # Fetch -> Parse -> Gemini -> Elvebredd -> audit_tools
+│   ├── price_bridge.py                     # Authenticated aiohttp WebSocket + HTTP bridge for Firefox
 │   ├── prompts/audit_rubric.md             # Compact qualitative rubric (~2.2k tokens)
-│   ├── storage.py                          # SQLite WAL store synced with Stage 1 JSON files
-│   ├── ticket_fetcher.py                   # Playwright api.tickettool.xyz iframe + .html fetcher
+│   ├── storage.py                          # Persistent SQLite WAL store + tiered 24h/72h cache
+│   ├── ticket_fetcher.py                   # Playwright iframe DOM + parallel pooled httpx image fetcher
 │   └── transcript_parser.py                # Deterministic HTML pre-parser + Pillow image resizer
+├── firefox_extension/                      # Pure Firefox MV3 WebSocket extension (on-demand background tab)
 ├── Dockerfile                              # Multi-arch (amd64/arm64) Python 3.13 + Playwright image
 ├── docker-compose.yml                      # 24/7 VPS Compose setup (volumes, healthcheck, log rotation)
 ├── DEPLOY.md                               # Step-by-step Linux VPS deployment & operations runbook
@@ -36,7 +38,9 @@ giveaway-ticket-auditor/
 ├── schemas/audit-schema.json               # Strict JSON Schema (Draft 2020-12)
 ├── scripts/
 │   ├── audit_tools.py                      # Pure stdlib Python CLI & importable library
+│   ├── build-firefox-extension.ps1         # Validate & zip firefox_extension/ for Mozilla AMO signing
 │   ├── push-auth.ps1                       # Local Ticket Tool login -> atomic SCP cookie upload to VPS
+│   ├── start-price-tunnel.ps1              # Optional SSH loopback tunnel (fallback to Tailscale)
 │   └── sync-initial-state.ps1              # One-time local -> VPS migration (.env, DB, audits, reports)
 ├── tests/
 │   ├── test_audit_tools.py                 # Stage 1 deterministic core unittest suite

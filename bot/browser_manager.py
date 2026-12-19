@@ -88,7 +88,13 @@ class BrowserManager:
             self._last_activity_ts = time.monotonic()
             return self._browser
 
-    async def _install_route_filter(self, context: Any, *, block_stylesheets: bool = False) -> None:
+    async def _install_route_filter(
+        self,
+        context: Any,
+        *,
+        block_stylesheets: bool = False,
+        block_images: bool = False,
+    ) -> None:
         async def _handle_route(route: Any) -> None:
             req = route.request
             res_type = req.resource_type
@@ -97,6 +103,9 @@ class BrowserManager:
                 await route.abort()
                 return
             if block_stylesheets and res_type == "stylesheet":
+                await route.abort()
+                return
+            if block_images and res_type == "image":
                 await route.abort()
                 return
             if any(part in url for part in _BLOCKED_URL_SUBSTRINGS):
@@ -137,7 +146,11 @@ class BrowserManager:
             ctx_kwargs["timezone_id"] = self.config.playwright_timezone_id
 
         self._tickettool_context = await browser.new_context(**ctx_kwargs)
-        await self._install_route_filter(self._tickettool_context, block_stylesheets=False)
+        await self._install_route_filter(
+            self._tickettool_context,
+            block_stylesheets=True,
+            block_images=True,
+        )
         self._tickettool_auth_mtime = current_mtime
         return self._tickettool_context
 

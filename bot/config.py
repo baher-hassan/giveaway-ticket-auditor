@@ -80,6 +80,15 @@ class BotConfig:
     cookie_expiry_warn_hours: float = 48.0
     healthcheck_file: Path = Path(tempfile.gettempdir()) / "giveaway-auditor-heartbeat"
     force_sync_commands: bool = False
+    price_bridge_enabled: bool = False
+    price_bridge_host: str = "127.0.0.1"
+    price_bridge_port: int = 8765
+    price_bridge_token: str = ""
+    price_bridge_wait_seconds: float = 45.0
+    gemini_thinking_budget: int = 256
+    queue_concurrency: int = 2
+    elvebredd_boundary_ttl_hours: int = 24
+    elvebredd_stable_ttl_hours: int = 72
 
     @property
     def data_dir(self) -> Path:
@@ -182,9 +191,31 @@ def load_config(
         ),
         healthcheck_file=healthcheck_path,
         force_sync_commands=_parse_bool(os.getenv("FORCE_SYNC_COMMANDS"), False),
+        price_bridge_enabled=_parse_bool(os.getenv("PRICE_BRIDGE_ENABLED"), False),
+        price_bridge_host=(os.getenv("PRICE_BRIDGE_HOST") or "127.0.0.1").strip(),
+        price_bridge_port=max(1, min(65535, _parse_int(os.getenv("PRICE_BRIDGE_PORT"), 8765))),
+        price_bridge_token=(os.getenv("PRICE_BRIDGE_TOKEN") or "").strip(),
+        price_bridge_wait_seconds=max(
+            0.0, _parse_float(os.getenv("PRICE_BRIDGE_WAIT_SECONDS"), 45.0) or 45.0
+        ),
+        gemini_thinking_budget=max(-1, _parse_int(os.getenv("GEMINI_THINKING_BUDGET"), 256)),
+        queue_concurrency=max(1, min(4, _parse_int(os.getenv("QUEUE_CONCURRENCY"), 2))),
+        elvebredd_boundary_ttl_hours=max(
+            1, _parse_int(os.getenv("ELVEBREDD_BOUNDARY_TTL_HOURS"), 24)
+        ),
+        elvebredd_stable_ttl_hours=max(
+            1, _parse_int(os.getenv("ELVEBREDD_STABLE_TTL_HOURS"), 72)
+        ),
     )
 
     errors: list[str] = []
+    if cfg.price_bridge_enabled and (
+        not cfg.price_bridge_token
+        or cfg.price_bridge_token == "change_me_to_a_long_random_secret_token"
+    ):
+        errors.append(
+            "PRICE_BRIDGE_TOKEN must be set to a strong secret when PRICE_BRIDGE_ENABLED=true."
+        )
     if require_discord:
         if not cfg.discord_bot_token or cfg.discord_bot_token == "your_discord_bot_token_here":
             errors.append("DISCORD_BOT_TOKEN is missing or still set to placeholder.")

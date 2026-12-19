@@ -21,7 +21,7 @@ from discord import app_commands
 from bot.auth_login import inspect_auth_state
 from bot.browser_manager import BrowserManager
 from bot.config import BotConfig, load_config
-from bot.elvebredd_client import ElvebreddClient
+from bot.elvebredd_client import ElvebreddClient, ElvebreddPricePendingError
 from bot.embeds import (
     build_ephemeral_summary,
     build_flagged_thread_messages,
@@ -29,6 +29,7 @@ from bot.embeds import (
 )
 from bot.llm_auditor import DailyQuotaExceededError, GeminiAuditor
 from bot.pipeline import AuditPipeline, AuditRunResult
+from bot.price_bridge import PriceBridgeServer
 from bot.storage import AuditStore
 from bot.ticket_fetcher import TicketFetcher, TicketToolAuthExpiredError
 from scripts import audit_tools
@@ -131,7 +132,7 @@ def compute_command_tree_hash(
             serialized.append({"name": getattr(cmd, "name", str(cmd))})
     serialized.sort(key=lambda item: (str(item.get("name", "")), int(item.get("type", 1))))
     payload = {
-        "private_guild_id": int(private_guild_id),
+        "sync_mode": "global_only_v2",
         "commands": serialized,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -156,6 +157,17 @@ class _QueuedJobOutcome:
     log_jump_url: str | None = None
     error: str | None = None
     auth_expired: bool = False
+    price_pending: bool = False
+    missing_items: list[dict[str, str]] | None = None
+
+
+def _format_missing_items_bullets(missing_items: list[dict[str, str]] | None) -> str:
+    if not missing_items:
+        return "• (unknown item)"
+    return "\n".join(
+        f"• **{m['item']}** (`{m['variant']}` `{m['potions']}`)"
+        for m in missing_items[:12]
+    )
 
 
 class TicketAuditorBot(discord.Client):
@@ -174,10 +186,30 @@ class TicketAuditorBot(discord.Client):
             db_path=config.sqlite_db_path,
             audit_index_path=config.audit_index_path,
             elvebredd_cache_path=config.elvebredd_cache_path,
+            persistent_connection=True,
         )
         self.browser_manager = BrowserManager(config)
         self.fetcher = TicketFetcher(self.browser_manager)
-        self.elvebredd = ElvebreddClient(self.store, self.browser_manager)
+        self.price_bridge: PriceBridgeServer | None = None
+        if config.price_bridge_enabled:
+            self.price_bridge = PriceBridgeServer(
+                store=self.store,
+                host=config.price_bridge_host,
+                port=config.price_bridge_port,
+                token=config.price_bridge_token,
+                on_prices_updated=self._on_bridge_prices_updated,
+                on_price_permanently_failed=self._on_bridge_prices_failed,
+                boundary_ttl_hours=config.elvebredd_boundary_ttl_hours,
+                stable_ttl_hours=config.elvebredd_stable_ttl_hours,
+            )
+        self.elvebredd = ElvebreddClient(
+            self.store,
+            self.browser_manager,
+            price_bridge=self.price_bridge,
+            bridge_wait_seconds=config.price_bridge_wait_seconds,
+            boundary_ttl_hours=config.elvebredd_boundary_ttl_hours,
+            stable_ttl_hours=config.elvebredd_stable_ttl_hours,
+        )
         self.llm = GeminiAuditor(config, self.store)
         self.pipeline = AuditPipeline(
             config=config,
@@ -188,8 +220,9 @@ class TicketAuditorBot(discord.Client):
         )
 
         self._wake_event = asyncio.Event()
-        self._worker_task: asyncio.Task[None] | None = None
+        self._worker_tasks: list[asyncio.Task[None]] = []
         self._maintenance_task: asyncio.Task[None] | None = None
+        self._bg_tasks: set[asyncio.Task[None]] = set()
         self._waiters: dict[int, asyncio.Future[_QueuedJobOutcome]] = {}
         self._auth_alert_sent: bool = False
         self._last_seen_auth_mtime: float | None = self._read_auth_mtime()
@@ -218,16 +251,31 @@ class TicketAuditorBot(discord.Client):
             if requeued:
                 logger.info("Re-queued %d auth_blocked job(s).", requeued)
 
-        # Sync commands only when command signatures changed (or FORCE_SYNC_COMMANDS=true)
+        # Resume any price_pending jobs whose missing items are already freshly cached
+        ready_price_jobs = self.store.requeue_ready_price_pending_jobs(
+            ttl_hours=self.config.elvebredd_boundary_ttl_hours,
+            stable_ttl_hours=self.config.elvebredd_stable_ttl_hours,
+        )
+        if ready_price_jobs:
+            logger.info("Re-queued %d ready price_pending job(s).", len(ready_price_jobs))
+
+        if self.price_bridge is not None:
+            await self.price_bridge.start()
+
+        # Sync commands globally ONLY (never duplicate onto private_guild_id) and clear stale guild copies
         cmd_hash = compute_command_tree_hash(self.tree, self.config.private_guild_id)
         saved_hash = self.store.get_meta("command_tree_hash")
         if self.config.force_sync_commands or saved_hash != cmd_hash:
-            logger.info("Syncing Discord application commands (hash=%s)...", cmd_hash[:12])
+            logger.info("Syncing Discord application commands globally (hash=%s)...", cmd_hash[:12])
             await self.tree.sync()
             if self.config.private_guild_id > 0:
                 guild_obj = discord.Object(id=self.config.private_guild_id)
-                self.tree.copy_global_to(guild=guild_obj)
+                self.tree.clear_commands(guild=guild_obj)
                 await self.tree.sync(guild=guild_obj)
+                logger.info(
+                    "Cleared stale guild-scoped command duplicates for guild %s.",
+                    self.config.private_guild_id,
+                )
             self.store.set_meta("command_tree_hash", cmd_hash)
         else:
             logger.info(
@@ -235,27 +283,41 @@ class TicketAuditorBot(discord.Client):
                 cmd_hash[:12],
             )
 
-        self._worker_task = asyncio.create_task(self._queue_worker_loop(), name="audit-queue-worker")
+        worker_count = max(1, int(self.config.queue_concurrency))
+        self._worker_tasks = [
+            asyncio.create_task(self._queue_worker_loop(), name=f"audit-queue-worker-{i + 1}")
+            for i in range(worker_count)
+        ]
         self._maintenance_task = asyncio.create_task(
             self._maintenance_loop(), name="bot-maintenance-loop"
         )
         self._wake_event.set()
-        logger.info("TicketAuditorBot setup complete.")
+        logger.info("TicketAuditorBot setup complete (queue_concurrency=%d).", worker_count)
 
     async def close(self) -> None:
-        for task in (self._maintenance_task, self._worker_task):
-            if task is not None and not task.done():
+        all_tasks: list[asyncio.Task[None]] = []
+        if self._maintenance_task is not None:
+            all_tasks.append(self._maintenance_task)
+        all_tasks.extend(self._worker_tasks)
+        all_tasks.extend(self._bg_tasks)
+        for task in all_tasks:
+            if not task.done():
                 task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+        for task in all_tasks:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
         try:
             if self.config.healthcheck_file.exists():
                 self.config.healthcheck_file.unlink()
         except OSError:
             pass
+        if self.price_bridge is not None:
+            await self.price_bridge.stop()
+        await self.fetcher.close()
         await self.browser_manager.close()
+        self.store.close()
         await super().close()
 
     async def on_ready(self) -> None:
@@ -276,34 +338,48 @@ class TicketAuditorBot(discord.Client):
                 return None
         return ch if isinstance(ch, discord.abc.Messageable) else None
 
+    def _track_bg_task(self, coro: Any) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def _populate_flagged_thread(self, msg: discord.Message, result: AuditRunResult) -> None:
+        """Create and populate the flagged-ticket breakdown thread asynchronously."""
+        slug = result.record["ticket"].get("slug") or result.channel_id
+        overall = str(result.record["verdict"]["overall"])
+        thread_name = f"{overall} — {slug}"[:95]
+        try:
+            thread = await msg.create_thread(name=thread_name, auto_archive_duration=1440)
+            for chunk in build_flagged_thread_messages(result):
+                await thread.send(chunk)
+            self.store.update_audit_discord_refs(
+                result.channel_id,
+                discord_message_id=msg.id,
+                discord_thread_id=thread.id,
+            )
+        except Exception as exc:
+            logger.warning("Could not create thread for flagged ticket %s: %s", result.channel_id, exc)
+
     async def _post_audit_to_log_channel(self, result: AuditRunResult) -> tuple[int | None, int | None, str | None]:
-        """Post color-coded embed to #audit-logs and auto-create a thread on FAIL / MINOR_FAIL / UNCLEAR."""
+        """Post color-coded embed to #audit-logs immediately and populate flagged thread in background."""
         channel = await self._get_log_channel()
         if channel is None:
             return None, None, None
 
         embed = build_summary_embed(result)
         msg = await channel.send(embed=embed)
-        thread_id: int | None = None
-
-        overall = str(result.record["verdict"]["overall"])
-        if overall in {"FAIL", "MINOR_FAIL", "UNCLEAR"} and hasattr(msg, "create_thread"):
-            slug = result.record["ticket"].get("slug") or result.channel_id
-            thread_name = f"{overall} — {slug}"[:95]
-            try:
-                thread = await msg.create_thread(name=thread_name, auto_archive_duration=1440)
-                thread_id = thread.id
-                for chunk in build_flagged_thread_messages(result):
-                    await thread.send(chunk)
-            except Exception as exc:
-                logger.warning("Could not create thread for flagged ticket %s: %s", result.channel_id, exc)
-
         self.store.update_audit_discord_refs(
             result.channel_id,
             discord_message_id=msg.id,
-            discord_thread_id=thread_id,
+            discord_thread_id=None,
         )
-        return msg.id, thread_id, getattr(msg, "jump_url", None)
+
+        overall = str(result.record["verdict"]["overall"])
+        if overall in {"FAIL", "MINOR_FAIL", "UNCLEAR"} and hasattr(msg, "create_thread"):
+            self._track_bg_task(self._populate_flagged_thread(msg, result))
+
+        return msg.id, None, getattr(msg, "jump_url", None)
 
     async def _enqueue_and_track(
         self,
@@ -338,13 +414,19 @@ class TicketAuditorBot(discord.Client):
         return job_id, fut
 
     async def _queue_worker_loop(self) -> None:
-        """Sequentially process queued ticket jobs respecting Playwright + Gemini rate limits."""
+        """Process queued ticket jobs concurrently (Playwright stays concurrency=1 via lock)."""
         while True:
             job = self.store.claim_next_pending_job()
             if job is None:
                 self._wake_event.clear()
-                await self._wake_event.wait()
-                continue
+                # Re-check once after clearing to avoid a lost wakeup between claim and clear
+                job = self.store.claim_next_pending_job()
+                if job is None:
+                    await self._wake_event.wait()
+                    continue
+            else:
+                # Keep sibling workers awake if more pending jobs may be waiting
+                self._wake_event.set()
 
             job_id = int(job["id"])
             channel_id = str(job["channel_id"])
@@ -352,6 +434,7 @@ class TicketAuditorBot(discord.Client):
             html_path = Path(job["html_path"]) if job.get("html_path") else None
             outcome = _QueuedJobOutcome()
 
+            keep_html_file = False
             try:
                 result = await self.pipeline.run_ticket(url=url, html_path=html_path)
                 _, _, jump_url = await self._post_audit_to_log_channel(result)
@@ -359,6 +442,7 @@ class TicketAuditorBot(discord.Client):
                 self._auth_alert_sent = False
                 outcome = _QueuedJobOutcome(result=result, log_jump_url=jump_url)
             except TicketToolAuthExpiredError as exc:
+                keep_html_file = True
                 logger.error("Auth expired while auditing %s: %s", channel_id, exc)
                 self.store.mark_job_auth_blocked(job_id, str(exc))
                 self._last_seen_auth_mtime = self._read_auth_mtime()
@@ -372,6 +456,36 @@ class TicketAuditorBot(discord.Client):
                             "Refresh cookies from your PC using `scripts/push-auth.ps1` (or run `python -m bot.auth_login` locally) — "
                             "the bot will automatically detect the new file and resume paused jobs."
                         )
+            except ElvebreddPricePendingError as exc:
+                keep_html_file = True
+                logger.info("Ticket %s paused waiting for Elvebredd prices: %s", channel_id, exc)
+                self.store.mark_job_price_pending(
+                    job_id,
+                    [m["key"] for m in exc.missing_items],
+                    str(exc),
+                )
+                outcome = _QueuedJobOutcome(
+                    price_pending=True,
+                    missing_items=exc.missing_items,
+                )
+                ch = await self._get_log_channel()
+                if ch is not None:
+                    bridge_hint = (
+                        "Your Firefox extension is connected, but it is currently paused."
+                        if exc.bridge_connected and not exc.bridge_online
+                        else (
+                            "Your Firefox extension timed out before finishing all lookups."
+                            if exc.bridge_online
+                            else "Your Elvebredd Firefox extension is currently offline."
+                        )
+                    )
+                    await ch.send(
+                        f"⏸️ **Audit paused for Elvebredd prices** — ticket `{channel_id}` (<{url}>)\n"
+                        f"{bridge_hint}\n"
+                        f"**Missing Shark value(s):**\n{_format_missing_items_bullets(exc.missing_items)}\n"
+                        "Start Firefox with the **Elvebredd Price Bridge** extension connected "
+                        "(or run `/price`) — this ticket will **auto-resume** as soon as those prices arrive."
+                    )
             except DailyQuotaExceededError as exc:
                 logger.warning("Gemini daily quota hit on %s: %s", channel_id, exc)
                 self.store.mark_job_failed(job_id, str(exc))
@@ -387,7 +501,7 @@ class TicketAuditorBot(discord.Client):
                 if ch is not None:
                     await ch.send(f"❌ **Audit failed** for `{channel_id}` (<{url}>):\n```{str(exc)[:500]}```")
             finally:
-                if html_path is not None and html_path.exists():
+                if not keep_html_file and html_path is not None and html_path.exists():
                     try:
                         html_path.unlink()
                     except OSError:
@@ -396,11 +510,49 @@ class TicketAuditorBot(discord.Client):
                 if waiter is not None and not waiter.done():
                     waiter.set_result(outcome)
 
+    async def _on_bridge_prices_updated(
+        self,
+        resolved_items: list[dict[str, Any]],
+        requeued_jobs: list[dict[str, Any]],
+    ) -> None:
+        if requeued_jobs:
+            self._wake_event.set()
+            summary = ", ".join(
+                f"`{r['item']} ({r['variant']} {r['potions']}) = {r['shark_value']}`"
+                for r in resolved_items[:6]
+            )
+            logger.info(
+                "Browser bridge resolved %d price(s); auto-resuming %d ticket(s).",
+                len(resolved_items),
+                len(requeued_jobs),
+            )
+            ch = await self._get_log_channel()
+            if ch is not None:
+                await ch.send(
+                    f"🔄 **Elvebredd prices received** ({summary}) — "
+                    f"auto-resuming **{len(requeued_jobs)}** paused ticket(s)!"
+                )
+
+    async def _on_bridge_prices_failed(self, failed_items: list[dict[str, Any]]) -> None:
+        if not failed_items:
+            return
+        lines = [
+            f"• **{f['item']}** (`{f['variant']}` `{f['potions']}`): `{f.get('last_error') or 'not found'}`"
+            for f in failed_items[:8]
+        ]
+        ch = await self._get_log_channel()
+        if ch is not None:
+            await ch.send(
+                "⚠️ **Browser bridge couldn't look up item(s) on Elvebredd after retries:**\n"
+                + "\n".join(lines)
+                + "\nAdd the Shark value manually with `/price` to auto-resume any paused ticket."
+            )
+
     # --- 24/7 Maintenance Loop (Heartbeat, Idle Browser, Auth Auto-Resume, Backups) ---
 
     def write_heartbeat(self, *, now_ts: float | None = None) -> bool:
         """Write a fresh Unix timestamp to `healthcheck_file` for Docker HEALTHCHECK."""
-        worker_alive = self._worker_task is not None and not self._worker_task.done()
+        worker_alive = any(not t.done() for t in self._worker_tasks)
         if not (self.is_ready() and not self.is_closed() and worker_alive):
             return False
         ts = time.time() if now_ts is None else now_ts
@@ -588,9 +740,12 @@ class TicketAuditorBot(discord.Client):
         outcomes = await asyncio.gather(*futures, return_exceptions=True)
         verdicts: list[str] = []
         had_error = False
+        had_price_pending = False
         for out in outcomes:
             if isinstance(out, Exception) or (isinstance(out, _QueuedJobOutcome) and out.error):
                 had_error = True
+            elif isinstance(out, _QueuedJobOutcome) and out.price_pending:
+                had_price_pending = True
             elif isinstance(out, _QueuedJobOutcome) and out.result is not None:
                 verdicts.append(str(out.result.record["verdict"]["overall"]))
 
@@ -601,6 +756,8 @@ class TicketAuditorBot(discord.Client):
 
         if had_error or "FAIL" in verdicts:
             emoji = "❌"
+        elif had_price_pending:
+            emoji = "⏸️"
         elif "MINOR_FAIL" in verdicts or "UNCLEAR" in verdicts:
             emoji = "⚠️"
         else:
@@ -663,7 +820,15 @@ class TicketAuditorBot(discord.Client):
                 )
                 return
 
-            if outcome.error:
+            if outcome.price_pending:
+                await interaction.followup.send(
+                    f"⏸️ Ticket `{src.channel_id}` is paused waiting for Elvebredd prices:\n"
+                    f"{_format_missing_items_bullets(outcome.missing_items)}\n"
+                    "Start Firefox with the **Elvebredd Price Bridge** extension connected (or run `/price`) — "
+                    "it will auto-resume and post the full embed to `#audit-logs`.",
+                    ephemeral=True,
+                )
+            elif outcome.error:
                 await interaction.followup.send(
                     f"❌ Audit error for `{src.channel_id}`:\n```{outcome.error[:500]}```",
                     ephemeral=True,
@@ -730,7 +895,15 @@ class TicketAuditorBot(discord.Client):
                 )
                 return
 
-            if outcome.error:
+            if outcome.price_pending:
+                await interaction.followup.send(
+                    f"⏸️ Ticket `{cid}` is paused waiting for Elvebredd prices:\n"
+                    f"{_format_missing_items_bullets(outcome.missing_items)}\n"
+                    "Start Firefox with the **Elvebredd Price Bridge** extension connected (or run `/price`) — "
+                    "it will auto-resume and post to `#audit-logs`.",
+                    ephemeral=True,
+                )
+            elif outcome.error:
                 await interaction.followup.send(
                     f"❌ Audit failed for `{cid}`:\n```{outcome.error[:500]}```", ephemeral=True
                 )
@@ -870,11 +1043,35 @@ class TicketAuditorBot(discord.Client):
                 value=f"`{self.config.gemini_model}` • **{stats['cached_items']}** cached pets • backup `{last_backup}`",
                 inline=True,
             )
+            if self.price_bridge is not None:
+                bstatus = self.price_bridge.get_status_dict()
+                transport = bstatus.get("transport", "none")
+                if bstatus["ready_for_lookups"] and transport == "websocket":
+                    tab_note = "tab open" if bstatus["tab_ready"] else "auto-tab ready"
+                    bridge_str = f"🟢 Connected via WebSocket ({tab_note})"
+                elif bstatus["ready_for_lookups"]:
+                    bridge_str = f"🟢 Ready (Elvebredd tab open, ping `{bstatus['last_seen_seconds_ago']}s` ago)"
+                elif bstatus["connected"] and bstatus["paused"]:
+                    bridge_str = "⏸️ Connected via Firefox (paused)"
+                elif bstatus["connected"]:
+                    bridge_str = f"🟡 Connected (Elvebredd tab closed, ping `{bstatus['last_seen_seconds_ago']}s` ago)"
+                else:
+                    last_txt = (
+                        f"last seen `{bstatus['last_seen_at']}`"
+                        if bstatus["last_seen_at"]
+                        else "never connected"
+                    )
+                    bridge_str = f"🔴 Offline ({last_txt})"
+                bridge_str += f" • Pending lookups: **{bstatus['pending_price_count']}**"
+            else:
+                bridge_str = "⚪ Disabled (`PRICE_BRIDGE_ENABLED=false`)"
+            embed.add_field(name="Elvebredd Price Bridge", value=bridge_str, inline=False)
             embed.add_field(
                 name="Audits & Queue",
                 value=(
                     f"Total audited: **{stats['total_audits']}** • "
                     f"Pending: **{q_counts.get('pending', 0)}** • "
+                    f"Price-pending: **{q_counts.get('price_pending', 0)}** • "
                     f"Auth-blocked: **{q_counts.get('auth_blocked', 0)}**"
                     + (f" (re-queued {requeued})" if requeued else "")
                 ),
@@ -936,8 +1133,22 @@ class TicketAuditorBot(discord.Client):
                     }
                 ]
             )
+            if self.price_bridge is not None:
+                self.price_bridge.notify_cache_updated()
+            resumed = self.store.requeue_ready_price_pending_jobs(
+                ttl_hours=self.config.elvebredd_boundary_ttl_hours,
+                stable_ttl_hours=self.config.elvebredd_stable_ttl_hours,
+            )
+            if resumed:
+                self._wake_event.set()
+            resumed_note = (
+                f"\n🔄 Auto-resumed **{len(resumed)}** paused ticket(s)!"
+                if resumed
+                else ""
+            )
             await interaction.response.send_message(
-                f"💾 Cached **{item.strip()}** (`{variant}` `{potions}`) = **{shark_value}** Shark (synced to SQLite + `data/elvebredd-cache.json`).",
+                f"💾 Cached **{item.strip()}** (`{variant}` `{potions}`) = **{shark_value}** Shark "
+                f"(synced to SQLite + `data/elvebredd-cache.json`).{resumed_note}",
                 ephemeral=True,
             )
 

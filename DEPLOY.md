@@ -144,6 +144,40 @@ rm -f data/auditor.db-wal data/auditor.db-shm
 docker compose up -d
 ```
 
+### Elvebredd Firefox WebSocket Price Bridge (Tailscale + Auto-Tab)
+
+Because Elvebredd blocks headless VPS browsers via Cloudflare, connect **Firefox** on your PC to the VPS bot using the pure Firefox Manifest V3 extension (`firefox_extension/`). It uses **WebSocket push (<100ms, 0 idle polling)** and opens a **silent background tab on demand**, closing it automatically after 45s idle (0 idle RAM).
+
+1. **Enable the bridge + Tailscale on the VPS (`.env`):**
+   Install Tailscale on both your VPS and Windows PC (free), then grab your VPS Tailscale IP (`tailscale ip -4`).
+   Generate a random token:
+   ```bash
+   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+   Add to `~/giveaway-ticket-auditor/.env`:
+   ```env
+   PRICE_BRIDGE_ENABLED=true
+   PRICE_BRIDGE_BIND_IP=<your-vps-tailscale-ip>
+   PRICE_BRIDGE_PORT=8765
+   PRICE_BRIDGE_TOKEN=<your_generated_token>
+   PRICE_BRIDGE_WAIT_SECONDS=45
+   ELVEBREDD_BOUNDARY_TTL_HOURS=24
+   ELVEBREDD_STABLE_TTL_HOURS=72
+   ```
+   Rebuild/restart Docker: `docker compose up -d --build`. Port `8765` binds strictly to your private Tailscale interface (never public internet). *(Fallback if you skip Tailscale: leave `PRICE_BRIDGE_BIND_IP=127.0.0.1` and run `.\scripts\start-price-tunnel.ps1`.)*
+
+2. **Package & Self-Sign the Firefox Extension (Permanent Install):**
+   ```powershell
+   .\scripts\build-firefox-extension.ps1
+   ```
+   - Upload `dist/elvebredd-price-bridge-firefox.zip` to [addons.mozilla.org/developers/](https://addons.mozilla.org/developers/) as **On your own (Unlisted)** — auto-signs in ~2 minutes for free.
+   - Download the signed `.xpi` and drag it into Firefox to install permanently. *(To quick-test before signing, load `firefox_extension/manifest.json` via `about:debugging#/runtime/this-firefox`.)*
+
+3. **Connect & Verify:**
+   - Click the extension icon -> click **Grant Access** if prompted -> enter `http://<your-vps-tailscale-ip>:8765` + `PRICE_BRIDGE_TOKEN` -> click **Save & Connect**.
+   - Click **Test Frost** with **no Elvebredd tab open** -> Firefox silently opens a background tab, reads `Frost Dragon (Normal FR)` in Shark mode, logs it, and closes the background tab after 45s idle.
+   - If a ticket hits a cache miss while your PC is off, the VPS pauses it as `price_pending` and **auto-resumes** (0 repeat Gemini calls) the instant Firefox reconnects on boot (or when you run `/price`).
+
 ### Useful Docker Commands
 
 ```bash

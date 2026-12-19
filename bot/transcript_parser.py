@@ -142,7 +142,7 @@ def _classify_discord_link(guild_id: str, channel_id: str) -> str:
     return "UNKNOWN"
 
 
-def _optimize_image_bytes(raw_bytes: bytes, *, max_edge: int = 1280, quality: int = 85) -> tuple[bytes, str]:
+def _optimize_image_bytes(raw_bytes: bytes, *, max_edge: int = 1024, quality: int = 80) -> tuple[bytes, str]:
     """Downscale oversized screenshots cleanly to save vision tokens while keeping badges sharp."""
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
@@ -155,7 +155,7 @@ def _optimize_image_bytes(raw_bytes: bytes, *, max_edge: int = 1280, quality: in
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            img.save(buf, format="JPEG", quality=quality)
             return buf.getvalue(), "image/jpeg"
     except Exception as exc:
         logger.warning("Pillow optimization failed, sending original image bytes: %s", exc)

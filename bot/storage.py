@@ -85,6 +85,23 @@ CREATE TABLE IF NOT EXISTS bot_meta (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS price_requests (
+    item_key TEXT PRIMARY KEY,
+    item TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    potions TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    claimed_by TEXT,
+    claimed_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    requested_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_price_requests_status
+    ON price_requests (status, requested_at);
 """
 
 
@@ -96,6 +113,36 @@ def _utc_date_str(now: datetime | None = None) -> str:
     return _utc_now(now).strftime("%Y-%m-%d")
 
 
+def effective_cache_ttl_hours(
+    item: str,
+    variant: str,
+    potions: str,
+    shark_value: float | None,
+    *,
+    frost_shark_value: float | None = None,
+    boundary_ttl_hours: int = 24,
+    stable_ttl_hours: int = 72,
+) -> int:
+    """Return strict boundary TTL for Frost Dragon FR or threshold-adjacent items, else stable TTL."""
+    norm_var = audit_tools.canonicalize_variant(variant)
+    norm_pot = audit_tools.canonicalize_potions(potions)
+    key = audit_tools.normalize_item_key(item, norm_var, norm_pot)
+    if key == "frost_dragon|Normal|FR" or shark_value is None:
+        return int(boundary_ttl_hours)
+
+    val = float(shark_value)
+    if 0.25 <= val <= 0.65 or 2.5 <= val <= 6.5:
+        return int(boundary_ttl_hours)
+
+    if frost_shark_value is not None and frost_shark_value > 0:
+        for frost_threshold in (0.1, 0.3):
+            target = frost_threshold * float(frost_shark_value)
+            if (target * 0.8) <= val <= (target * 1.2):
+                return int(boundary_ttl_hours)
+
+    return int(stable_ttl_hours)
+
+
 class AuditStore:
     """Concurrency-safe SQLite WAL store synchronized with Stage 1 JSON artifacts."""
 
@@ -104,21 +151,52 @@ class AuditStore:
         db_path: Path,
         audit_index_path: Path,
         elvebredd_cache_path: Path,
+        *,
+        persistent_connection: bool = False,
     ) -> None:
         self.db_path = db_path
         self.audit_index_path = audit_index_path
         self.elvebredd_cache_path = elvebredd_cache_path
+        self._persistent_connection = bool(persistent_connection)
+        self._conn: sqlite3.Connection | None = None
         self._lock = threading.RLock()
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _open_configured_connection(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=15.0,
+            check_same_thread=False,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def close(self) -> None:
+        """Close the persistent SQLite connection if enabled."""
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        if self._persistent_connection:
+            with self._lock:
+                if self._conn is None:
+                    self._conn = self._open_configured_connection()
+                conn = self._conn
+                with conn:
+                    yield conn
+            return
+
+        conn = self._open_configured_connection()
         try:
             with conn:
                 yield conn
@@ -416,6 +494,128 @@ class AuditStore:
             )
             return int(cur.rowcount)
 
+    def mark_job_price_pending(
+        self,
+        job_id: int,
+        missing_item_keys: list[str],
+        reason: str = "",
+    ) -> None:
+        now_iso = audit_tools.utc_now_iso()
+        payload = json.dumps(
+            {
+                "missing_keys": list(dict.fromkeys(str(k) for k in missing_item_keys if k)),
+                "reason": reason[:400],
+            },
+            separators=(",", ":"),
+        )
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE audit_queue SET status = 'price_pending', error = ?, updated_at = ? WHERE id = ?",
+                (payload[:1000], now_iso, job_id),
+            )
+
+    def get_price_pending_jobs(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit_queue WHERE status = 'price_pending' ORDER BY id ASC"
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                missing_keys: list[str] = []
+                raw_err = d.get("error") or ""
+                try:
+                    parsed = json.loads(raw_err)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("missing_keys"), list):
+                        missing_keys = [str(k) for k in parsed["missing_keys"] if k]
+                except Exception:
+                    pass
+                d["missing_keys"] = missing_keys
+                out.append(d)
+            return out
+
+    def requeue_ready_price_pending_jobs(
+        self,
+        *,
+        ttl_hours: int = 24,
+        stable_ttl_hours: int | None = None,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Re-queue any `price_pending` jobs whose required items are now freshly cached."""
+        ref_now = _utc_now(now)
+        now_iso = audit_tools.utc_now_iso(ref_now)
+        pending_jobs = self.get_price_pending_jobs()
+        requeued: list[dict[str, Any]] = []
+
+        frost_shark_value: float | None = None
+        if stable_ttl_hours is not None:
+            frost_lookup = self.get_cached_item(
+                "Frost Dragon", "Normal", "FR", ttl_hours=ttl_hours, now=ref_now
+            )
+            if frost_lookup["entry"] is not None:
+                frost_shark_value = float(frost_lookup["entry"]["shark_value"])
+
+        for job in pending_jobs:
+            missing_keys: list[str] = job.get("missing_keys") or []
+            all_ready = True
+            for key in missing_keys:
+                hit = False
+                with self._lock, self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT item, variant, potions, shark_value, updated_at FROM elvebredd_cache WHERE item_key = ?",
+                        (key,),
+                    ).fetchone()
+                if row is not None:
+                    updated_dt = audit_tools.parse_iso_dt(str(row["updated_at"]))
+                    eff_ttl = (
+                        effective_cache_ttl_hours(
+                            str(row["item"]),
+                            str(row["variant"]),
+                            str(row["potions"]),
+                            float(row["shark_value"]),
+                            frost_shark_value=frost_shark_value,
+                            boundary_ttl_hours=ttl_hours,
+                            stable_ttl_hours=stable_ttl_hours,
+                        )
+                        if stable_ttl_hours is not None
+                        else ttl_hours
+                    )
+                    if (ref_now - updated_dt) <= timedelta(hours=eff_ttl):
+                        hit = True
+                if not hit:
+                    parts = key.split("|")
+                    if len(parts) == 3:
+                        item_name, variant, potions = parts[0].replace("_", " "), parts[1], parts[2]
+                    else:
+                        item_name, variant, potions = key, "Normal", "NP"
+                    lookup = self.get_cached_item(
+                        item_name,
+                        variant,
+                        potions,
+                        ttl_hours=ttl_hours,
+                        stable_ttl_hours=stable_ttl_hours,
+                        frost_shark_value=frost_shark_value,
+                        now=ref_now,
+                    )
+                    hit = lookup["status"] == "HIT"
+                if not hit:
+                    all_ready = False
+                    break
+            if all_ready:
+                with self._lock, self._connect() as conn:
+                    cur = conn.execute(
+                        """
+                        UPDATE audit_queue
+                        SET status = 'pending', error = NULL, updated_at = ?
+                        WHERE id = ? AND status = 'price_pending'
+                        """,
+                        (now_iso, int(job["id"])),
+                    )
+                    if cur.rowcount > 0:
+                        requeued.append(job)
+
+        return requeued
+
     def recover_interrupted_jobs(self) -> int:
         now_iso = audit_tools.utc_now_iso()
         with self._lock, self._connect() as conn:
@@ -445,6 +645,8 @@ class AuditStore:
         potions: str = "NP",
         *,
         ttl_hours: int = 24,
+        stable_ttl_hours: int | None = None,
+        frost_shark_value: float | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         norm_var = audit_tools.canonicalize_variant(variant)
@@ -476,25 +678,41 @@ class AuditStore:
 
         updated_dt = audit_tools.parse_iso_dt(str(row["updated_at"]))
         age = ref_now - updated_dt
+        shark_val = float(row["shark_value"])
+        eff_ttl = (
+            effective_cache_ttl_hours(
+                str(row["item"]),
+                str(row["variant"]),
+                str(row["potions"]),
+                shark_val,
+                frost_shark_value=frost_shark_value,
+                boundary_ttl_hours=ttl_hours,
+                stable_ttl_hours=stable_ttl_hours,
+            )
+            if stable_ttl_hours is not None
+            else ttl_hours
+        )
         entry = {
             "item": row["item"],
             "variant": row["variant"],
             "potions": row["potions"],
-            "shark_value": float(row["shark_value"]),
+            "shark_value": shark_val,
             "updated_at": row["updated_at"],
             "notes": row["notes"],
         }
-        if age > timedelta(hours=ttl_hours):
+        if age > timedelta(hours=eff_ttl):
             return {
                 "status": "EXPIRED",
                 "key": key,
                 "age_hours": round(age.total_seconds() / 3600.0, 2),
+                "ttl_hours": eff_ttl,
                 "entry": entry,
             }
         return {
             "status": "HIT",
             "key": key,
             "age_hours": round(age.total_seconds() / 3600.0, 2),
+            "ttl_hours": eff_ttl,
             "entry": entry,
         }
 
@@ -534,12 +752,230 @@ class AuditStore:
                         """,
                         (key, item_name, norm_var, norm_pot, shark_val, now_iso, notes),
                     )
+                    conn.execute(
+                        """
+                        UPDATE price_requests
+                        SET status = 'resolved', last_error = NULL, updated_at = ?
+                        WHERE item_key = ? AND status != 'resolved'
+                        """,
+                        (now_iso, key),
+                    )
 
             audit_tools.cache_set_batch(
                 self.elvebredd_cache_path,
                 items,
                 now=now_dt,
             )
+
+    # --- Browser Price Bridge Requests ---
+
+    def enqueue_price_requests(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        now: datetime | None = None,
+    ) -> list[dict[str, str]]:
+        """Insert or re-open pending price lookup requests for the browser bridge."""
+        if not items:
+            return []
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        enqueued: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        with self._lock, self._connect() as conn:
+            for raw in items:
+                item_name = str(raw.get("item") or raw.get("name") or "").strip()
+                if not item_name:
+                    continue
+                norm_var = audit_tools.canonicalize_variant(raw.get("variant", "Normal"))
+                norm_pot = audit_tools.canonicalize_potions(raw.get("potions", "NP"))
+                key = audit_tools.normalize_item_key(item_name, norm_var, norm_pot)
+                if key in seen:
+                    continue
+                seen.add(key)
+
+                existing = conn.execute(
+                    "SELECT status FROM price_requests WHERE item_key = ?",
+                    (key,),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        """
+                        INSERT INTO price_requests (
+                            item_key, item, variant, potions, status,
+                            attempts, requested_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                        """,
+                        (key, item_name, norm_var, norm_pot, now_iso, now_iso),
+                    )
+                elif str(existing["status"]) in {"resolved", "failed"}:
+                    conn.execute(
+                        """
+                        UPDATE price_requests
+                        SET item = ?, variant = ?, potions = ?, status = 'pending',
+                            claimed_by = NULL, claimed_at = NULL, attempts = 0,
+                            last_error = NULL, requested_at = ?, updated_at = ?
+                        WHERE item_key = ?
+                        """,
+                        (item_name, norm_var, norm_pot, now_iso, now_iso, key),
+                    )
+                enqueued.append(
+                    {
+                        "item_key": key,
+                        "item": item_name,
+                        "variant": norm_var,
+                        "potions": norm_pot,
+                    }
+                )
+        return enqueued
+
+    def claim_pending_price_requests(
+        self,
+        *,
+        client_id: str,
+        limit: int = 5,
+        lease_seconds: int = 90,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Reclaim expired leases and atomically claim up to `limit` pending price requests."""
+        ref_now = _utc_now(now)
+        now_iso = audit_tools.utc_now_iso(ref_now)
+        stale_cutoff_iso = audit_tools.utc_now_iso(ref_now - timedelta(seconds=lease_seconds))
+        max_rows = max(1, min(20, int(limit)))
+
+        with self._lock, self._connect() as conn:
+            # Release any stale claimed leases back to pending
+            conn.execute(
+                """
+                UPDATE price_requests
+                SET status = 'pending', claimed_by = NULL, claimed_at = NULL, updated_at = ?
+                WHERE status = 'claimed' AND claimed_at IS NOT NULL AND claimed_at < ?
+                """,
+                (now_iso, stale_cutoff_iso),
+            )
+            rows = conn.execute(
+                """
+                SELECT * FROM price_requests
+                WHERE status = 'pending'
+                ORDER BY requested_at ASC
+                LIMIT ?
+                """,
+                (max_rows,),
+            ).fetchall()
+            claimed: list[dict[str, Any]] = []
+            for r in rows:
+                conn.execute(
+                    """
+                    UPDATE price_requests
+                    SET status = 'claimed', claimed_by = ?, claimed_at = ?, updated_at = ?
+                    WHERE item_key = ?
+                    """,
+                    (client_id[:120], now_iso, now_iso, r["item_key"]),
+                )
+                d = dict(r)
+                d["status"] = "claimed"
+                d["claimed_by"] = client_id[:120]
+                d["claimed_at"] = now_iso
+                claimed.append(d)
+            return claimed
+
+    def resolve_price_request(
+        self,
+        *,
+        item_key: str | None = None,
+        item: str,
+        variant: str = "Normal",
+        potions: str = "NP",
+        shark_value: float,
+        notes: str | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        """Persist a resolved Shark value into cache and mark the price request resolved."""
+        ref_now = _utc_now(now)
+        now_iso = audit_tools.utc_now_iso(ref_now)
+        norm_var = audit_tools.canonicalize_variant(variant)
+        norm_pot = audit_tools.canonicalize_potions(potions)
+        canon_key = audit_tools.normalize_item_key(item.strip(), norm_var, norm_pot)
+
+        self.upsert_cached_items(
+            [
+                {
+                    "item": item.strip(),
+                    "variant": norm_var,
+                    "potions": norm_pot,
+                    "shark_value": float(shark_value),
+                    "notes": notes or "Resolved via Elvebredd Browser Bridge",
+                }
+            ],
+            now=ref_now,
+        )
+        if item_key and item_key != canon_key:
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE price_requests
+                    SET status = 'resolved', last_error = NULL, updated_at = ?
+                    WHERE item_key = ?
+                    """,
+                    (now_iso, item_key),
+                )
+        return canon_key
+
+    def fail_price_request(
+        self,
+        item_key: str,
+        error: str,
+        *,
+        max_attempts: int = 3,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Record a lookup failure; retry until `max_attempts`, then mark `failed`."""
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM price_requests WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+            if not row:
+                return None
+            new_attempts = int(row["attempts"]) + 1
+            new_status = "failed" if new_attempts >= max_attempts else "pending"
+            conn.execute(
+                """
+                UPDATE price_requests
+                SET status = ?, attempts = ?, claimed_by = NULL, claimed_at = NULL,
+                    last_error = ?, updated_at = ?
+                WHERE item_key = ?
+                """,
+                (new_status, new_attempts, error[:400], now_iso, item_key),
+            )
+            result = dict(row)
+            result["status"] = new_status
+            result["attempts"] = new_attempts
+            result["last_error"] = error[:400]
+            return result
+
+    def list_pending_price_requests(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM price_requests
+                WHERE status IN ('pending', 'claimed')
+                ORDER BY requested_at ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_failed_price_requests(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM price_requests
+                WHERE status = 'failed'
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     # --- Phase 2 Value Updates History ---
 
@@ -617,6 +1053,11 @@ class AuditStore:
                 """
             ).fetchone()
             cache_cnt = int(conn.execute("SELECT COUNT(*) FROM elvebredd_cache").fetchone()[0])
+            pending_price_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM price_requests WHERE status IN ('pending', 'claimed')"
+                ).fetchone()[0]
+            )
 
         return {
             "total_audits": total,
@@ -625,6 +1066,7 @@ class AuditStore:
             "total_tokens_out": int(agg["total_out"]),
             "avg_latency_ms": int(agg["avg_ms"]),
             "cached_items": cache_cnt,
+            "pending_price_requests": pending_price_cnt,
             "queue_counts": self.count_jobs_by_status(),
             "today_api_usage": self.get_daily_api_usage(),
         }

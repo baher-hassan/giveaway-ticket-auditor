@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Elvebredd Price Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <h1>Elvebredd Price Bridge</h1>
+        <p class="subtitle">Firefox WebSocket • Giveaway Auditor</p>
+      </div>
+      <span id="statusBadge" class="badge offline">Offline</span>
+    </header>
+
+    <section id="permBanner" class="card perm-banner hidden">
+      <span>Firefox needs permission to access Elvebredd and your VPS bridge.</span>
+      <button id="grantPermBtn" type="button" class="btn-primary">Grant Access</button>
+    </section>
+
+    <section class="card stats-row">
+      <div class="stat">
+        <span class="stat-label">Auto Tab</span>
+        <strong id="tabState">Idle (0 RAM)</strong>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Pending Pets</span>
+        <strong id="pendingCount">0</strong>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Paused Tickets</span>
+        <strong id="pausedJobs">0</strong>
+      </div>
+    </section>
+
+    <section class="card">
+      <label class="field">
+        <span>Bridge Endpoint URL (Tailscale IP)</span>
+        <input id="endpointUrl" type="url" placeholder="http://100.x.y.z:8765" autocomplete="off" />
+      </label>
+
+      <label class="field">
+        <span>Bearer Token (<code>PRICE_BRIDGE_TOKEN</code>)</span>
+        <div class="token-row">
+          <input id="token" type="password" placeholder="Paste token from VPS .env" autocomplete="off" />
+          <button id="toggleTokenVis" type="button" class="btn-secondary btn-icon">Show</button>
+        </div>
+      </label>
+
+      <label class="checkbox-row">
+        <input id="autoCloseTab" type="checkbox" checked />
+        <span>Auto-close background tab after 45s idle (0 RAM)</span>
+      </label>
+
+      <div class="btn-row">
+        <button id="saveBtn" type="button" class="btn-primary">Save &amp; Connect</button>
+        <button id="pauseBtn" type="button" class="btn-secondary">Pause</button>
+      </div>
+      <div id="feedback" class="feedback" role="status"></div>
+    </section>
+
+    <section class="card actions-row">
+      <button id="openCalcBtn" type="button" class="btn-secondary">Open Calc</button>
+      <button id="selfTestBtn" type="button" class="btn-secondary">Test Frost</button>
+      <button id="checkNowBtn" type="button" class="btn-secondary">Check Now</button>
+    </section>
+
+    <section class="card">
+      <div class="log-header">
+        <span>Recent Lookups</span>
+        <button id="clearLogBtn" type="button" class="link-btn">Clear</button>
+      </div>
+      <ul id="logList" class="log-list">
+        <li class="empty">No lookups yet.</li>
+      </ul>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,209 @@
+const els = {
+  statusBadge: document.getElementById("statusBadge"),
+  permBanner: document.getElementById("permBanner"),
+  grantPermBtn: document.getElementById("grantPermBtn"),
+  tabState: document.getElementById("tabState"),
+  pendingCount: document.getElementById("pendingCount"),
+  pausedJobs: document.getElementById("pausedJobs"),
+  endpointUrl: document.getElementById("endpointUrl"),
+  token: document.getElementById("token"),
+  toggleTokenVis: document.getElementById("toggleTokenVis"),
+  autoCloseTab: document.getElementById("autoCloseTab"),
+  saveBtn: document.getElementById("saveBtn"),
+  pauseBtn: document.getElementById("pauseBtn"),
+  openCalcBtn: document.getElementById("openCalcBtn"),
+  selfTestBtn: document.getElementById("selfTestBtn"),
+  checkNowBtn: document.getElementById("checkNowBtn"),
+  clearLogBtn: document.getElementById("clearLogBtn"),
+  feedback: document.getElementById("feedback"),
+  logList: document.getElementById("logList")
+};
+
+function setFeedback(text, kind = "") {
+  els.feedback.textContent = text || "";
+  els.feedback.className = `feedback ${kind}`.trim();
+}
+
+function renderState(state = {}, paused = false) {
+  els.pauseBtn.textContent = paused ? "Resume" : "Pause";
+  els.tabState.textContent = state.tabOpen ? "Active" : "Idle (0 RAM)";
+  els.pendingCount.textContent = String(Number(state.pendingCount || 0));
+  els.pausedJobs.textContent = String(Number(state.pricePendingJobs || 0));
+
+  if (paused) {
+    els.statusBadge.textContent = "Paused";
+    els.statusBadge.className = "badge paused";
+  } else if (state.connected) {
+    els.statusBadge.textContent = "WS Ready";
+    els.statusBadge.className = "badge ready";
+  } else {
+    els.statusBadge.textContent = "Offline";
+    els.statusBadge.className = "badge offline";
+  }
+}
+
+function renderLog(entries = []) {
+  els.logList.innerHTML = "";
+  if (!entries.length) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = "No lookups yet.";
+    els.logList.appendChild(li);
+    return;
+  }
+
+  for (const item of entries.slice(0, 12)) {
+    const li = document.createElement("li");
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "log-name";
+    const prefix = item.isSelfTest ? "[Test] " : "";
+    nameSpan.textContent = `${prefix}${item.item} (${item.variant} ${item.potions})`;
+    nameSpan.title = item.error ? `${nameSpan.textContent} — ${item.error}` : nameSpan.textContent;
+
+    const valSpan = document.createElement("span");
+    if (item.status === "ok") {
+      valSpan.className = "log-val";
+      valSpan.textContent = `${item.shark_value} Shark`;
+    } else {
+      valSpan.className = "log-err";
+      valSpan.textContent = "Error";
+      valSpan.title = item.error || "Lookup failed";
+    }
+
+    li.appendChild(nameSpan);
+    li.appendChild(valSpan);
+    els.logList.appendChild(li);
+  }
+}
+
+async function checkHostPermissions() {
+  try {
+    const hasElvebredd = await browser.permissions.contains({
+      origins: ["https://elvebredd.com/*"]
+    });
+    els.permBanner.classList.toggle("hidden", hasElvebredd);
+  } catch (_) {
+    els.permBanner.classList.add("hidden");
+  }
+}
+
+async function hydrate() {
+  await checkHostPermissions();
+  const stored = await browser.storage.local.get([
+    "endpointUrl",
+    "token",
+    "paused",
+    "autoCloseTab",
+    "runtimeState",
+    "recentLog"
+  ]);
+
+  els.endpointUrl.value = stored.endpointUrl || "http://127.0.0.1:8765";
+  els.token.value = stored.token || "";
+  els.autoCloseTab.checked = stored.autoCloseTab !== false;
+
+  renderState(stored.runtimeState || {}, Boolean(stored.paused));
+  renderLog(Array.isArray(stored.recentLog) ? stored.recentLog : []);
+
+  if (stored.runtimeState && stored.runtimeState.error) {
+    setFeedback(stored.runtimeState.error, "err");
+  }
+}
+
+els.grantPermBtn.addEventListener("click", async () => {
+  try {
+    const origins = ["https://elvebredd.com/*", "http://*/*", "https://*/*"];
+    const granted = await browser.permissions.request({ origins });
+    if (granted) {
+      els.permBanner.classList.add("hidden");
+      setFeedback("Permissions granted!", "ok");
+    }
+  } catch (err) {
+    setFeedback(err instanceof Error ? err.message : String(err), "err");
+  }
+});
+
+els.toggleTokenVis.addEventListener("click", () => {
+  const showing = els.token.type === "text";
+  els.token.type = showing ? "password" : "text";
+  els.toggleTokenVis.textContent = showing ? "Show" : "Hide";
+});
+
+els.saveBtn.addEventListener("click", async () => {
+  els.saveBtn.disabled = true;
+  setFeedback("Connecting WebSocket...");
+  try {
+    const resp = await browser.runtime.sendMessage({
+      type: "SAVE_SETTINGS",
+      endpointUrl: els.endpointUrl.value,
+      token: els.token.value,
+      autoCloseTab: els.autoCloseTab.checked
+    });
+    const st = (resp && resp.state) || {};
+    renderState(st, Boolean(st.paused));
+    if (st.connected) {
+      setFeedback("Connected! Background auto-tab is ready.", "ok");
+    } else {
+      setFeedback(st.error || "Could not connect to VPS bridge.", "err");
+    }
+  } catch (err) {
+    setFeedback(err instanceof Error ? err.message : String(err), "err");
+  } finally {
+    els.saveBtn.disabled = false;
+  }
+});
+
+els.pauseBtn.addEventListener("click", async () => {
+  const resp = await browser.runtime.sendMessage({ type: "TOGGLE_PAUSE" });
+  if (!resp) return;
+  renderState(resp.state || {}, Boolean(resp.paused));
+  setFeedback(resp.paused ? "Bridge paused." : "Bridge resumed.", "ok");
+});
+
+els.openCalcBtn.addEventListener("click", () => {
+  browser.runtime.sendMessage({ type: "OPEN_CALCULATOR" });
+});
+
+els.checkNowBtn.addEventListener("click", async () => {
+  els.checkNowBtn.disabled = true;
+  setFeedback("Syncing with VPS...");
+  try {
+    const resp = await browser.runtime.sendMessage({ type: "CHECK_NOW" });
+    const st = (resp && resp.state) || {};
+    renderState(st, Boolean(st.paused));
+    const stored = await browser.storage.local.get("recentLog");
+    renderLog(Array.isArray(stored.recentLog) ? stored.recentLog : []);
+    setFeedback(
+      st.connected ? `Synced (${st.pendingCount || 0} pending pets).` : st.error || "Bridge offline.",
+      st.connected ? "ok" : "err"
+    );
+  } finally {
+    els.checkNowBtn.disabled = false;
+  }
+});
+
+els.selfTestBtn.addEventListener("click", async () => {
+  els.selfTestBtn.disabled = true;
+  setFeedback("Running Frost Dragon (Normal FR) in background tab...");
+  try {
+    const resp = await browser.runtime.sendMessage({ type: "RUN_SELF_TEST" });
+    const stored = await browser.storage.local.get("recentLog");
+    renderLog(Array.isArray(stored.recentLog) ? stored.recentLog : []);
+    if (resp && resp.ok && resp.result) {
+      setFeedback(`Passed! Frost Dragon FR = ${resp.result.shark_value} Shark (auto-closes in 45s)`, "ok");
+    } else {
+      setFeedback((resp && resp.error) || "Self-test failed.", "err");
+    }
+  } catch (err) {
+    setFeedback(err instanceof Error ? err.message : String(err), "err");
+  } finally {
+    els.selfTestBtn.disabled = false;
+  }
+});
+
+els.clearLogBtn.addEventListener("click", async () => {
+  await browser.storage.local.set({ recentLog: [] });
+  renderLog([]);
+});
+
+hydrate();

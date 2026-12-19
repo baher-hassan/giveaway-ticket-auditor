@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "Elvebredd Price Bridge (Giveaway Auditor)",
+  "version": "2.0.0",
+  "description": "Resolves Adopt Me Shark values on demand in a background Elvebredd calculator tab over WebSocket for the Giveaway Ticket Auditor Discord bot.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "elvebredd-price-bridge@giveaway-auditor",
+      "strict_min_version": "121.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    }
+  },
+  "permissions": [
+    "storage",
+    "tabs",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://elvebredd.com/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://elvebredd.com/adopt-me-calculator*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Elvebredd Price Bridge",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

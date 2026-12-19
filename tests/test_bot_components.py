@@ -807,80 +807,814 @@ class TestHostingReadiness(unittest.TestCase):
                     backup_retention_days=7,
                 )
                 bot = TicketAuditorBot(cfg)
-                bot.store.initialize()
+                try:
+                    bot.store.initialize()
 
-                # Command tree hash is deterministic and sensitive to guild target
-                h1 = compute_command_tree_hash(bot.tree, 123)
-                h2 = compute_command_tree_hash(bot.tree, 123)
-                h3 = compute_command_tree_hash(bot.tree, 999)
-                self.assertEqual(h1, h2)
-                self.assertNotEqual(h1, h3)
+                    # Command tree hash is deterministic and uses global_only_v2 (no duplicate guild sync)
+                    h1 = compute_command_tree_hash(bot.tree, 123)
+                    h2 = compute_command_tree_hash(bot.tree, 123)
+                    h3 = compute_command_tree_hash(bot.tree, 999)
+                    self.assertEqual(h1, h2)
+                    self.assertEqual(h1, h3)
 
-                # Heartbeat only writes when ready + worker alive
-                self.assertFalse(bot.write_heartbeat(now_ts=1000.0))
-                bot.is_ready = lambda: True  # type: ignore[method-assign]
-                bot.is_closed = lambda: False  # type: ignore[method-assign]
-                bot._worker_task = SimpleNamespace(done=lambda: False)  # type: ignore[assignment]
-                self.assertTrue(bot.write_heartbeat(now_ts=1234.5))
-                self.assertEqual(float(hc_file.read_text(encoding="utf-8").strip()), 1234.5)
+                    # Heartbeat only writes when ready + at least one worker alive
+                    self.assertFalse(bot.write_heartbeat(now_ts=1000.0))
+                    bot.is_ready = lambda: True  # type: ignore[method-assign]
+                    bot.is_closed = lambda: False  # type: ignore[method-assign]
+                    bot._worker_tasks = [SimpleNamespace(done=lambda: False)]  # type: ignore[list-item]
+                    self.assertTrue(bot.write_heartbeat(now_ts=1234.5))
+                    self.assertEqual(float(hc_file.read_text(encoding="utf-8").strip()), 1234.5)
 
-                sent_messages: list[str] = []
+                    sent_messages: list[str] = []
 
-                class FakeChannel:
-                    async def send(self, content: str) -> None:
-                        sent_messages.append(content)
+                    class FakeChannel:
+                        async def send(self, content: str) -> None:
+                            sent_messages.append(content)
 
-                async def _fake_log_channel():
-                    return FakeChannel()
+                    async def _fake_log_channel():
+                        return FakeChannel()
 
-                bot._get_log_channel = _fake_log_channel  # type: ignore[method-assign]
+                    bot._get_log_channel = _fake_log_channel  # type: ignore[method-assign]
 
-                # Simulate auth_blocked job + fresh cookie file uploaded via SCP
-                jid = bot.store.enqueue_job(
-                    channel_id="555",
-                    url=SAMPLE_URL,
-                    source_trigger="slash_audit",
-                    requested_by=42,
+                    # Simulate auth_blocked job + fresh cookie file uploaded via SCP
+                    jid = bot.store.enqueue_job(
+                        channel_id="555",
+                        url=SAMPLE_URL,
+                        source_trigger="slash_audit",
+                        requested_by=42,
+                    )
+                    bot.store.mark_job_auth_blocked(jid, "expired")
+                    bot._auth_alert_sent = True
+                    bot._last_seen_auth_mtime = 1.0
+
+                    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+                    auth_file.write_text(
+                        json.dumps(
+                            {
+                                "cookies": [
+                                    {
+                                        "domain": "tickettool.xyz",
+                                        "name": "auth",
+                                        "value": "fresh",
+                                        "expires": (now + timedelta(hours=20)).timestamp(),
+                                    }
+                                ]
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    future_mtime = time.time() + 10.0
+                    os.utime(auth_file, (future_mtime, future_mtime))
+
+                    requeued = await bot.check_auth_file_refresh()
+                    self.assertEqual(requeued, 1)
+                    self.assertFalse(bot._auth_alert_sent)
+                    self.assertTrue(bot._wake_event.is_set())
+                    self.assertTrue(any("Fresh Ticket Tool cookies detected" in m for m in sent_messages))
+
+                    # Proactive 48h expiry warning fires once per UTC day
+                    self.assertTrue(await bot.check_cookie_expiry_warning(now=now))
+                    self.assertFalse(await bot.check_cookie_expiry_warning(now=now))
+                    self.assertTrue(any("expiring soon" in m for m in sent_messages))
+
+                    # Daily SQLite backup runs once per UTC day
+                    b1 = await bot.run_daily_backup_if_due(now=now)
+                    self.assertIsNotNone(b1)
+                    self.assertTrue(b1.exists())
+                    self.assertIsNone(await bot.run_daily_backup_if_due(now=now))
+                finally:
+                    bot.store.close()
+
+        asyncio.run(_run())
+
+    def test_price_bridge_http_auth_claim_result_and_auto_resume(self) -> None:
+        import aiohttp
+        from bot.price_bridge import PriceBridgeServer
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                store = AuditStore(
+                    db_path=root / "data" / "auditor.db",
+                    audit_index_path=root / "data" / "audit-index.json",
+                    elvebredd_cache_path=root / "data" / "elvebredd-cache.json",
                 )
-                bot.store.mark_job_auth_blocked(jid, "expired")
-                bot._auth_alert_sent = True
-                bot._last_seen_auth_mtime = 1.0
+                store.initialize()
 
-                now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
-                auth_file.write_text(
-                    json.dumps(
-                        {
-                            "cookies": [
-                                {
-                                    "domain": "tickettool.xyz",
-                                    "name": "auth",
-                                    "value": "fresh",
-                                    "expires": (now + timedelta(hours=20)).timestamp(),
-                                }
+                updated_events: list[tuple[int, int]] = []
+                failed_events: list[int] = []
+
+                async def _on_updated(resolved_items, requeued_jobs) -> None:
+                    updated_events.append((len(resolved_items), len(requeued_jobs)))
+
+                async def _on_failed(failed_items) -> None:
+                    failed_events.append(len(failed_items))
+
+                bridge = PriceBridgeServer(
+                    store=store,
+                    host="127.0.0.1",
+                    port=0,
+                    token="super-secret-token-123",
+                    on_prices_updated=_on_updated,
+                    on_price_permanently_failed=_on_failed,
+                )
+                await bridge.start()
+                base = f"http://127.0.0.1:{bridge.bound_port}"
+                auth_headers = {"Authorization": "Bearer super-secret-token-123"}
+
+                try:
+                    async with aiohttp.ClientSession() as session:
+                        # Unauthenticated /health works; /api/status requires Bearer token
+                        async with session.get(f"{base}/health") as r:
+                            self.assertEqual(r.status, 200)
+                        async with session.get(f"{base}/api/status") as r:
+                            self.assertEqual(r.status, 401)
+                        async with session.get(
+                            f"{base}/api/status",
+                            headers={"Authorization": "Bearer wrong-token"},
+                        ) as r:
+                            self.assertEqual(r.status, 401)
+
+                        # Pause a ticket awaiting 2 missing items
+                        jid = store.enqueue_job(
+                            channel_id="999888",
+                            url=SAMPLE_URL,
+                            source_trigger="slash_audit",
+                            requested_by=42,
+                        )
+                        enq = store.enqueue_price_requests(
+                            [
+                                {"item": "Frost Dragon", "variant": "Normal", "potions": "FR"},
+                                {"item": "Wild Boar", "variant": "N", "potions": "R"},
                             ]
-                        }
-                    ),
-                    encoding="utf-8",
+                        )
+                        store.mark_job_price_pending(jid, [e["item_key"] for e in enq], "offline")
+
+                        # Heartbeat marks extension connected & ready
+                        async with session.post(
+                            f"{base}/api/heartbeat",
+                            headers=auth_headers,
+                            json={"client_id": "ext-1", "tab_ready": True, "paused": False, "version": "1.0.0"},
+                        ) as r:
+                            self.assertEqual(r.status, 200)
+                            hb = await r.json()
+                            self.assertEqual(hb["pending_count"], 2)
+                            self.assertEqual(hb["price_pending_jobs"], 1)
+
+                        self.assertTrue(bridge.is_connected)
+                        self.assertTrue(bridge.is_ready_for_lookups)
+
+                        # Claim both jobs; immediate second claim returns empty due to lease
+                        async with session.post(
+                            f"{base}/api/jobs/claim",
+                            headers=auth_headers,
+                            json={"client_id": "ext-1", "limit": 5},
+                        ) as r:
+                            self.assertEqual(r.status, 200)
+                            claimed = (await r.json())["jobs"]
+                            self.assertEqual(len(claimed), 2)
+
+                        async with session.post(
+                            f"{base}/api/jobs/claim",
+                            headers=auth_headers,
+                            json={"client_id": "ext-1", "limit": 5},
+                        ) as r:
+                            self.assertEqual((await r.json())["jobs"], [])
+
+                        # Submit 1st price -> job remains price_pending until 2nd arrives
+                        async with session.post(
+                            f"{base}/api/jobs/result",
+                            headers=auth_headers,
+                            json={
+                                "client_id": "ext-1",
+                                "results": [
+                                    {
+                                        "item_key": claimed[0]["item_key"],
+                                        "item": claimed[0]["item"],
+                                        "variant": claimed[0]["variant"],
+                                        "potions": claimed[0]["potions"],
+                                        "shark_value": 335.0,
+                                        "status": "ok",
+                                    }
+                                ],
+                            },
+                        ) as r:
+                            res1 = await r.json()
+                            self.assertEqual(res1["resolved"], 1)
+                            self.assertEqual(res1["requeued_jobs"], 0)
+                        self.assertEqual(store.count_jobs_by_status().get("price_pending"), 1)
+
+                        # Submit 2nd price -> job auto-resumes back to pending!
+                        async with session.post(
+                            f"{base}/api/jobs/result",
+                            headers=auth_headers,
+                            json={
+                                "client_id": "ext-1",
+                                "results": [
+                                    {
+                                        "item_key": claimed[1]["item_key"],
+                                        "item": claimed[1]["item"],
+                                        "variant": claimed[1]["variant"],
+                                        "potions": claimed[1]["potions"],
+                                        "shark_value": 8.5,
+                                        "status": "ok",
+                                    }
+                                ],
+                            },
+                        ) as r:
+                            res2 = await r.json()
+                            self.assertEqual(res2["resolved"], 1)
+                            self.assertEqual(res2["requeued_jobs"], 1)
+
+                        self.assertEqual(store.count_jobs_by_status().get("pending"), 1)
+                        self.assertEqual(store.count_jobs_by_status().get("price_pending", 0), 0)
+                        self.assertEqual(updated_events[-1], (1, 1))
+                        self.assertEqual(
+                            store.get_cached_item("Frost Dragon", "Normal", "FR")["entry"]["shark_value"],
+                            335.0,
+                        )
+
+                        # Test permanent failure callback after 3 failed attempts
+                        bad = store.enqueue_price_requests(
+                            [{"item": "Nonexistent Pet", "variant": "Normal", "potions": "NP"}]
+                        )[0]
+                        for _ in range(3):
+                            async with session.post(
+                                f"{base}/api/jobs/result",
+                                headers=auth_headers,
+                                json={
+                                    "client_id": "ext-1",
+                                    "results": [
+                                        {
+                                            "item_key": bad["item_key"],
+                                            "status": "error",
+                                            "error": "Not found",
+                                        }
+                                    ],
+                                },
+                            ) as r:
+                                self.assertEqual(r.status, 200)
+                        self.assertEqual(failed_events, [1])
+                finally:
+                    await bridge.stop()
+
+        asyncio.run(_run())
+
+    def test_elvebredd_client_bridge_offline_pause_and_online_live_wait(self) -> None:
+        from bot.elvebredd_client import ElvebreddClient, ElvebreddPricePendingError
+        from bot.price_bridge import PriceBridgeServer
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                store = AuditStore(
+                    db_path=root / "data" / "auditor.db",
+                    audit_index_path=root / "data" / "audit-index.json",
+                    elvebredd_cache_path=root / "data" / "elvebredd-cache.json",
                 )
-                future_mtime = time.time() + 10.0
-                os.utime(auth_file, (future_mtime, future_mtime))
+                store.initialize()
+                bridge = PriceBridgeServer(store=store, token="tok")
+                client = ElvebreddClient(
+                    store,
+                    SimpleNamespace(),  # type: ignore[arg-type]
+                    price_bridge=bridge,
+                    bridge_wait_seconds=5.0,
+                )
 
-                requeued = await bot.check_auth_file_refresh()
-                self.assertEqual(requeued, 1)
-                self.assertFalse(bot._auth_alert_sent)
-                self.assertTrue(bot._wake_event.is_set())
-                self.assertTrue(any("Fresh Ticket Tool cookies detected" in m for m in sent_messages))
+                # Offline bridge -> raises ElvebreddPricePendingError immediately & queues request
+                with self.assertRaises(ElvebreddPricePendingError) as ctx:
+                    await client.resolve_items(
+                        [{"name": "Dragonfruit Fox", "variant": "Normal", "potions": "NP"}],
+                        include_frost_baseline=True,
+                    )
+                self.assertFalse(ctx.exception.bridge_online)
+                self.assertEqual(len(store.list_pending_price_requests()), 2)
 
-                # Proactive 48h expiry warning fires once per UTC day
-                self.assertTrue(await bot.check_cookie_expiry_warning(now=now))
-                self.assertFalse(await bot.check_cookie_expiry_warning(now=now))
-                self.assertTrue(any("expiring soon" in m for m in sent_messages))
+                # Mark bridge online & resolve items asynchronously while resolve_items() waits
+                bridge._record_heartbeat(client_id="ext-1", tab_ready=True, paused=False)
 
-                # Daily SQLite backup runs once per UTC day
-                b1 = await bot.run_daily_backup_if_due(now=now)
-                self.assertIsNotNone(b1)
-                self.assertTrue(b1.exists())
-                self.assertIsNone(await bot.run_daily_backup_if_due(now=now))
+                async def _deliver_prices() -> None:
+                    await asyncio.sleep(0.15)
+                    store.resolve_price_request(
+                        item="Frost Dragon", variant="Normal", potions="FR", shark_value=335.0
+                    )
+                    store.resolve_price_request(
+                        item="Dragonfruit Fox", variant="Normal", potions="NP", shark_value=2.5
+                    )
+                    bridge.notify_cache_updated()
+
+                task = asyncio.create_task(_deliver_prices())
+                resolved = await client.resolve_items(
+                    [{"name": "Dragonfruit Fox", "variant": "Normal", "potions": "NP"}],
+                    include_frost_baseline=True,
+                )
+                await task
+                frost_key = audit_tools.normalize_item_key("Frost Dragon", "Normal", "FR")
+                fox_key = audit_tools.normalize_item_key("Dragonfruit Fox", "Normal", "NP")
+                self.assertEqual(resolved[frost_key]["shark_value"], 335.0)
+                self.assertEqual(resolved[fox_key]["shark_value"], 2.5)
+
+        asyncio.run(_run())
+
+    def test_pipeline_stages_extraction_across_price_pending_resume(self) -> None:
+        from bot.elvebredd_client import ElvebreddClient
+        from bot.price_bridge import PriceBridgeServer
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = BotConfig(
+                    project_root=root,
+                    discord_bot_token="test-token",
+                    private_guild_id=123,
+                    audit_log_channel_id=456,
+                    queue_channel_id=789,
+                    allowed_user_ids=frozenset({42}),
+                    gemini_api_key="test-key",
+                    gemini_model="gemini-2.5-flash",
+                    gemini_rpm_limit=10,
+                    gemini_rpd_limit=250,
+                    gemini_escalation_model=None,
+                    enable_context_cache=False,
+                    tickettool_auth_state=root / "secrets" / "auth.json",
+                    playwright_headless=True,
+                    tickettool_cooldown_seconds=0.0,
+                    elvebredd_cooldown_seconds=0.0,
+                    sqlite_db_path=root / "data" / "auditor.db",
+                    local_timezone_offset_hours=0.0,
+                    log_level="WARNING",
+                )
+                store = AuditStore(
+                    db_path=cfg.sqlite_db_path,
+                    audit_index_path=cfg.audit_index_path,
+                    elvebredd_cache_path=cfg.elvebredd_cache_path,
+                )
+                store.initialize()
+
+                bridge = PriceBridgeServer(store=store, token="tok")
+                elvebredd = ElvebreddClient(
+                    store,
+                    SimpleNamespace(),  # type: ignore[arg-type]
+                    price_bridge=bridge,
+                    bridge_wait_seconds=2.0,
+                )
+
+                fetch_calls = 0
+                llm_calls = 0
+
+                class SpyFetcher:
+                    async def fetch_from_tickettool(self, url: str) -> FetchedTranscript:
+                        nonlocal fetch_calls
+                        fetch_calls += 1
+                        return FetchedTranscript(
+                            url=url,
+                            channel_id="1583306609730519060",
+                            bucket_id="1410644140421021757",
+                            slug="closed-0001",
+                            html=SAMPLE_HTML,
+                            source="tickettool",
+                            attachments={},
+                        )
+
+                class SpyLLM:
+                    async def analyze_transcript(self, parsed) -> LLMCallResult:
+                        nonlocal llm_calls
+                        llm_calls += 1
+                        ext = TicketAIExtraction(
+                            donor=DonorExtract(username="donor_user"),
+                            main_staff=["staff_mod"],
+                            requested_type="GIVEAWAY",
+                            posted_link="https://discord.com/channels/1128017896648491068/1131276440839659580/1589999999999990001",
+                            form_details=FormDetailsExtract(
+                                item_category="ADOPT_ME",
+                                duration_minutes=2880,
+                                claim_time_minutes=1440,
+                                winner_count=1,
+                                bypasser_count=0,
+                                total_item_count=1,
+                                is_drawing=False,
+                                requirements_summary=None,
+                            ),
+                            per_winner_payouts=[
+                                WinnerPayoutExtract(
+                                    winner_index=1,
+                                    items=[
+                                        PayoutItemExtract(
+                                            name="Wild Boar", variant="N", potions="R", quantity=1
+                                        )
+                                    ],
+                                )
+                            ],
+                            image_checks=[
+                                ImageCheckExtract(
+                                    message_ref="M2 (Attachment 1)",
+                                    status="VERIFIED",
+                                    proof_type="INVENTORY",
+                                    observed_items=[
+                                        ObservedItemExtract(
+                                            name="Wild Boar", variant="N", potions="R", quantity=1
+                                        )
+                                    ],
+                                    notes="Verified NR Wild Boar in backpack.",
+                                )
+                            ],
+                            hold_proof=HoldProofExtract(),
+                            closeout=CloseoutExtract(is_completed_payout=True),
+                            staff_response_gaps=[],
+                            qualitative_rules=[
+                                QualitativeRuleResult(rule_id="R1", status="PASS", reason="Complete form."),
+                                QualitativeRuleResult(rule_id="R2", status="PASS", reason="Verified inventory."),
+                                QualitativeRuleResult(rule_id="R7", status="NOT_APPLICABLE", reason="N/A"),
+                                QualitativeRuleResult(rule_id="R8", status="NOT_APPLICABLE", reason="N/A"),
+                                QualitativeRuleResult(rule_id="R10", status="NOT_APPLICABLE", reason="N/A"),
+                                QualitativeRuleResult(rule_id="R11", status="NOT_APPLICABLE", reason="N/A"),
+                                QualitativeRuleResult(rule_id="R12", status="NOT_APPLICABLE", reason="N/A"),
+                                QualitativeRuleResult(rule_id="R13", status="NOT_APPLICABLE", reason="N/A"),
+                            ],
+                        )
+                        return LLMCallResult(
+                            extraction=ext,
+                            tokens_in=500,
+                            tokens_out=200,
+                            model_used="gemini-2.5-flash",
+                            escalated=False,
+                        )
+
+                pipeline = AuditPipeline(
+                    config=cfg,
+                    store=store,
+                    fetcher=SpyFetcher(),  # type: ignore[arg-type]
+                    elvebredd=elvebredd,
+                    llm=SpyLLM(),  # type: ignore[arg-type]
+                )
+
+                # First run pauses because bridge is offline & cache is empty
+                from bot.elvebredd_client import ElvebreddPricePendingError
+
+                with self.assertRaises(ElvebreddPricePendingError):
+                    await pipeline.run_ticket(url=SAMPLE_URL)
+                self.assertEqual(fetch_calls, 1)
+                self.assertEqual(llm_calls, 1)
+
+                # Populate prices (as browser extension or /price would), then resume
+                store.upsert_cached_items(
+                    [
+                        {"item": "Frost Dragon", "variant": "Normal", "potions": "FR", "shark_value": 130.0},
+                        {"item": "Wild Boar", "variant": "N", "potions": "R", "shark_value": 8.5},
+                    ]
+                )
+                res = await pipeline.run_ticket(url=SAMPLE_URL)
+                self.assertEqual(res.record["verdict"]["overall"], "PASS")
+                # Proves resume reused staged extraction with 0 extra Playwright/Gemini calls!
+                self.assertEqual(fetch_calls, 1)
+                self.assertEqual(llm_calls, 1)
+
+        asyncio.run(_run())
+
+    def test_setup_hook_clears_guild_duplicates_and_syncs_globally_only(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = BotConfig(
+                    project_root=root,
+                    discord_bot_token="test-token",
+                    private_guild_id=123456,
+                    audit_log_channel_id=456,
+                    queue_channel_id=789,
+                    allowed_user_ids=frozenset({42}),
+                    gemini_api_key="test-key",
+                    gemini_model="gemini-2.5-flash",
+                    gemini_rpm_limit=10,
+                    gemini_rpd_limit=250,
+                    gemini_escalation_model=None,
+                    enable_context_cache=False,
+                    tickettool_auth_state=root / "secrets" / "missing.json",
+                    playwright_headless=True,
+                    tickettool_cooldown_seconds=0.0,
+                    elvebredd_cooldown_seconds=0.0,
+                    sqlite_db_path=root / "data" / "auditor.db",
+                    local_timezone_offset_hours=0.0,
+                    log_level="WARNING",
+                    queue_concurrency=2,
+                )
+                bot = TicketAuditorBot(cfg)
+                sync_calls: list[int | None] = []
+                cleared_guilds: list[int] = []
+                copied_guilds: list[int] = []
+
+                async def _fake_sync(*, guild=None):
+                    sync_calls.append(getattr(guild, "id", None) if guild is not None else None)
+                    return []
+
+                def _fake_clear(*, guild):
+                    cleared_guilds.append(guild.id)
+
+                def _fake_copy(*, guild):
+                    copied_guilds.append(guild.id)
+
+                bot.tree.sync = _fake_sync  # type: ignore[method-assign]
+                bot.tree.clear_commands = _fake_clear  # type: ignore[method-assign]
+                bot.tree.copy_global_to = _fake_copy  # type: ignore[method-assign]
+
+                try:
+                    await bot.setup_hook()
+                    self.assertEqual(sync_calls, [None, 123456])
+                    self.assertEqual(cleared_guilds, [123456])
+                    self.assertEqual(copied_guilds, [])
+                    self.assertEqual(len(bot._worker_tasks), 2)
+                finally:
+                    for t in [*bot._worker_tasks, bot._maintenance_task]:
+                        if t is not None and not t.done():
+                            t.cancel()
+                            try:
+                                await t
+                            except asyncio.CancelledError:
+                                pass
+                    await bot.fetcher.close()
+                    await bot.browser_manager.close()
+                    bot.store.close()
+                    del bot
+                    import gc
+                    gc.collect()
+
+        asyncio.run(_run())
+
+    def test_gemini_auditor_passes_thinking_budget(self) -> None:
+        from bot.llm_auditor import GeminiAuditor
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                rubric = root / "bot" / "prompts" / "audit_rubric.md"
+                rubric.parent.mkdir(parents=True, exist_ok=True)
+                rubric.write_text("Test rubric.", encoding="utf-8")
+
+                cfg = BotConfig(
+                    project_root=root,
+                    discord_bot_token="t",
+                    private_guild_id=1,
+                    audit_log_channel_id=1,
+                    queue_channel_id=1,
+                    allowed_user_ids=frozenset({1}),
+                    gemini_api_key="test-key",
+                    gemini_model="gemini-2.5-flash",
+                    gemini_rpm_limit=10,
+                    gemini_rpd_limit=250,
+                    gemini_escalation_model=None,
+                    enable_context_cache=False,
+                    tickettool_auth_state=root / "auth.json",
+                    playwright_headless=True,
+                    tickettool_cooldown_seconds=0.0,
+                    elvebredd_cooldown_seconds=0.0,
+                    sqlite_db_path=root / "data" / "auditor.db",
+                    local_timezone_offset_hours=0.0,
+                    log_level="WARNING",
+                    gemini_thinking_budget=256,
+                )
+                store = AuditStore(
+                    db_path=cfg.sqlite_db_path,
+                    audit_index_path=cfg.audit_index_path,
+                    elvebredd_cache_path=cfg.elvebredd_cache_path,
+                )
+                store.initialize()
+                auditor = GeminiAuditor(cfg, store)
+
+                captured_configs: list[object] = []
+
+                class FakeModels:
+                    async def generate_content(self, *, model, contents, config):
+                        captured_configs.append(config)
+                        ext = TicketAIExtraction(
+                            donor=DonorExtract(username="d"),
+                            form_details=FormDetailsExtract(),
+                        )
+                        return SimpleNamespace(
+                            parsed=ext,
+                            usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=5),
+                        )
+
+                auditor._client = SimpleNamespace(aio=SimpleNamespace(models=FakeModels()))
+                await auditor._call_model("gemini-2.5-flash", ["hello"])
+                self.assertEqual(len(captured_configs), 1)
+                tc = getattr(captured_configs[0], "thinking_config", None)
+                self.assertIsNotNone(tc)
+                self.assertEqual(tc.thinking_budget, 256)
+
+        asyncio.run(_run())
+
+    def test_persistent_sqlite_and_tiered_cache_ttl(self) -> None:
+        from bot.storage import effective_cache_ttl_hours
+
+        self.assertEqual(
+            effective_cache_ttl_hours("Frost Dragon", "Normal", "FR", 335.0, frost_shark_value=335.0),
+            24,
+        )
+        self.assertEqual(
+            effective_cache_ttl_hours("Ant", "Normal", "NP", 0.45, frost_shark_value=335.0),
+            24,
+        )
+        self.assertEqual(
+            effective_cache_ttl_hours("Turtle", "N", "FR", 3.6, frost_shark_value=335.0),
+            24,
+        )
+        self.assertEqual(
+            effective_cache_ttl_hours("Cow", "Normal", "FR", 33.0, frost_shark_value=335.0),
+            24,  # within ±20% of 0.1 * 335 = 33.5
+        )
+        self.assertEqual(
+            effective_cache_ttl_hours("Wild Boar", "N", "R", 15.0, frost_shark_value=335.0),
+            72,  # comfortably non-boundary
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = AuditStore(
+                db_path=root / "data" / "auditor.db",
+                audit_index_path=root / "data" / "audit-index.json",
+                elvebredd_cache_path=root / "data" / "elvebredd-cache.json",
+                persistent_connection=True,
+            )
+            try:
+                store.initialize()
+                t0 = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+                store.upsert_cached_items(
+                    [
+                        {"item": "Frost Dragon", "variant": "Normal", "potions": "FR", "shark_value": 335.0},
+                        {"item": "Ant", "variant": "Normal", "potions": "NP", "shark_value": 0.45},
+                        {"item": "Wild Boar", "variant": "N", "potions": "R", "shark_value": 15.0},
+                    ],
+                    now=t0,
+                )
+                # At +48h: Frost Dragon FR and boundary Ant are EXPIRED; non-boundary Wild Boar is HIT
+                t48 = t0 + timedelta(hours=48)
+                self.assertEqual(
+                    store.get_cached_item("Frost Dragon", "Normal", "FR", ttl_hours=24, stable_ttl_hours=72, frost_shark_value=335.0, now=t48)["status"],
+                    "EXPIRED",
+                )
+                self.assertEqual(
+                    store.get_cached_item("Ant", "Normal", "NP", ttl_hours=24, stable_ttl_hours=72, frost_shark_value=335.0, now=t48)["status"],
+                    "EXPIRED",
+                )
+                self.assertEqual(
+                    store.get_cached_item("Wild Boar", "N", "R", ttl_hours=24, stable_ttl_hours=72, frost_shark_value=335.0, now=t48)["status"],
+                    "HIT",
+                )
+                # At +73h: Wild Boar expires too
+                t73 = t0 + timedelta(hours=73)
+                self.assertEqual(
+                    store.get_cached_item("Wild Boar", "N", "R", ttl_hours=24, stable_ttl_hours=72, frost_shark_value=335.0, now=t73)["status"],
+                    "EXPIRED",
+                )
+            finally:
+                store.close()
+
+    def test_price_bridge_websocket_instant_push_and_reconnect_catchup(self) -> None:
+        import aiohttp
+        from bot.elvebredd_client import ElvebreddClient
+        from bot.price_bridge import PriceBridgeServer
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                store = AuditStore(
+                    db_path=root / "data" / "auditor.db",
+                    audit_index_path=root / "data" / "audit-index.json",
+                    elvebredd_cache_path=root / "data" / "elvebredd-cache.json",
+                    persistent_connection=True,
+                )
+                store.initialize()
+                bridge = PriceBridgeServer(
+                    store=store,
+                    host="127.0.0.1",
+                    port=0,
+                    token="ws-secret-token",
+                )
+                client = ElvebreddClient(
+                    store,
+                    SimpleNamespace(),  # type: ignore[arg-type]
+                    price_bridge=bridge,
+                    bridge_wait_seconds=5.0,
+                )
+                await bridge.start()
+                base_http = f"http://127.0.0.1:{bridge.bound_port}"
+                base_ws = f"ws://127.0.0.1:{bridge.bound_port}"
+
+                try:
+                    async with aiohttp.ClientSession() as session:
+                        # Reject bad WS token with 401
+                        with self.assertRaises(aiohttp.WSServerHandshakeError) as ctx:
+                            await session.ws_connect(f"{base_ws}/api/ws?token=wrong")
+                        self.assertEqual(ctx.exception.status, 401)
+
+                        # Queue a paused job while offline (simulates PC off)
+                        jid = store.enqueue_job(channel_id="777", url=SAMPLE_URL, source_trigger="queue")
+                        enq = store.enqueue_price_requests(
+                            [{"item": "Dragonfruit Fox", "variant": "Normal", "potions": "NP"}]
+                        )
+                        store.mark_job_price_pending(jid, [enq[0]["item_key"]], "offline")
+
+                        # Connect Firefox WS client -> immediately receives hello + queued job catch-up!
+                        async with session.ws_connect(
+                            f"{base_ws}/api/ws?token=ws-secret-token&client_id=firefox-test"
+                        ) as ws:
+                            hello = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(hello["type"], "hello")
+                            pushed = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(pushed["type"], "jobs")
+                            self.assertEqual(pushed["jobs"][0]["item"], "Dragonfruit Fox")
+
+                            # Ready even with 0 calculator tabs open (auto-tab opens on demand)
+                            self.assertTrue(bridge.is_ready_for_lookups)
+
+                            await ws.send_json(
+                                {
+                                    "type": "results",
+                                    "results": [
+                                        {
+                                            "item_key": pushed["jobs"][0]["item_key"],
+                                            "item": "Dragonfruit Fox",
+                                            "variant": "Normal",
+                                            "potions": "NP",
+                                            "shark_value": 2.25,
+                                            "status": "ok",
+                                        }
+                                    ],
+                                }
+                            )
+                            ack = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(ack["type"], "ack")
+                            self.assertEqual(ack["requeued_jobs"], 1)
+
+                            # Instant push during live resolve_items() call
+                            resolve_task = asyncio.create_task(
+                                client.resolve_items([], include_frost_baseline=True)
+                            )
+                            live_push = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(live_push["type"], "jobs")
+                            self.assertEqual(live_push["jobs"][0]["item"], "Frost Dragon")
+                            await ws.send_json(
+                                {
+                                    "type": "results",
+                                    "results": [
+                                        {
+                                            "item_key": live_push["jobs"][0]["item_key"],
+                                            "item": "Frost Dragon",
+                                            "variant": "Normal",
+                                            "potions": "FR",
+                                            "shark_value": 335.0,
+                                            "status": "ok",
+                                        }
+                                    ],
+                                }
+                            )
+                            _ = await ws.receive_json(timeout=2.0)
+                            resolved = await asyncio.wait_for(resolve_task, timeout=2.0)
+                            self.assertEqual(resolved["frost_dragon|Normal|FR"]["shark_value"], 335.0)
+
+                        # Status endpoint still reports cleanly after disconnect
+                        async with session.get(
+                            f"{base_http}/api/status",
+                            headers={"Authorization": "Bearer ws-secret-token"},
+                        ) as r:
+                            st = await r.json()
+                            self.assertEqual(st["ws_clients"], 0)
+                finally:
+                    await bridge.stop()
+                    store.close()
+
+        asyncio.run(_run())
+
+    def test_ticket_fetcher_downloads_images_in_parallel(self) -> None:
+        from bot.ticket_fetcher import DownloadedAttachment, TicketFetcher
+
+        async def _run() -> None:
+            fetcher = TicketFetcher(SimpleNamespace())  # type: ignore[arg-type]
+            active = 0
+            peak = 0
+
+            async def _fake_dl(client, img_url: str) -> DownloadedAttachment:
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0.05)
+                active -= 1
+                return DownloadedAttachment(
+                    url=img_url,
+                    filename="img.png",
+                    status="VERIFIED",
+                    content_type="image/png",
+                    data=b"png",
+                )
+
+            fetcher._download_via_httpx = _fake_dl  # type: ignore[method-assign]
+            try:
+                urls = [f"https://cdn.discordapp.com/attachments/1/2/img{i}.png" for i in range(6)]
+                out = await fetcher._download_images_parallel(urls, max_concurrency=4)
+                self.assertEqual(len(out), 6)
+                self.assertGreaterEqual(peak, 2)
+                self.assertTrue(all(v.status == "VERIFIED" for v in out.values()))
+            finally:
+                await fetcher.close()
 
         asyncio.run(_run())
 
