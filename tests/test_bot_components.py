@@ -1618,6 +1618,120 @@ class TestHostingReadiness(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_tickettool_base64_transcript_parser_and_attachments(self) -> None:
+        import base64
+        from bot.ticket_fetcher import TicketFetcher
+
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), color=(40, 120, 200)).save(buf, format="PNG")
+        inline_b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        messages_payload = [
+            {
+                "id": "1001",
+                "user_id": "557628352828014614",
+                "username": "Ticket Tool",
+                "nick": "Ticket Tool",
+                "bot": True,
+                "created": 1796809370000,
+                "edited": None,
+                "content": "<@1365565611362488340> Welcome <@&1131240920415748188>",
+                "discordData": {
+                    "1365565611362488340": {"name": "donor_one", "nick": "donor_one"},
+                    "1131240920415748188": {"name": "Stocker"},
+                },
+                "embeds": [{"description": "Please run ?gform2"}],
+                "attachments": [],
+            },
+            {
+                "id": "1002",
+                "user_id": "1365565611362488340",
+                "username": "donor_one",
+                "nick": "donor_one",
+                "bot": False,
+                "created": 1796809907000,
+                "edited": 1796809920000,
+                "content": "Prize: 1x Classic Trading Stand in <#1128033724638970057>",
+                "discordData": {"1128033724638970057": {"name": "chat"}},
+                "embeds": [],
+                "attachments": [
+                    {
+                        "name": "proof.png",
+                        "url": "",
+                        "base64": inline_b64,
+                    },
+                    {
+                        "name": "remote.jpg",
+                        "url": "https://cdn.discordapp.com/attachments/1/2/remote.jpg",
+                        "base64": "",
+                    },
+                ],
+            },
+            {
+                "id": "1003",
+                "user_id": "1309295502466220192",
+                "username": "staff_one",
+                "nick": "staff_one",
+                "bot": False,
+                "created": 1796886457000,
+                "edited": None,
+                "reference": {"channel": "1", "server": "2", "message": "1002"},
+                "content": (
+                    "Started: https://discord.com/channels/1128017896648491068/1171493032902787183/1580480809650102317 "
+                    "Proof: https://discord.com/channels/1128017896648491068/1131385166238072883/1581946996602966076"
+                ),
+                "discordData": {},
+                "embeds": [],
+                "attachments": [],
+            },
+        ]
+        encoded_msgs = base64.b64encode(json.dumps(messages_payload).encode("utf-8")).decode("ascii")
+        b64_html = (
+            "<Base-Transcript>"
+            '<script src="https://tickettool.xyz/transcript/transcript.bundle.min.obv.js"></script>'
+            f'<script type="text/javascript">let messages = "{encoded_msgs}";window.Convert(messages)</script>'
+        )
+
+        async def _run() -> None:
+            fetcher = TicketFetcher(SimpleNamespace())  # type: ignore[arg-type]
+
+            async def _fake_dl(client, img_url: str) -> DownloadedAttachment:
+                return DownloadedAttachment(
+                    url=img_url,
+                    filename="remote.jpg",
+                    status="EXPIRED_IMAGE",
+                    error="HTTP 404",
+                )
+
+            fetcher._download_via_httpx = _fake_dl  # type: ignore[method-assign]
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    html_file = Path(tmp) / "transcript-demo.html"
+                    html_file.write_text(b64_html, encoding="utf-8")
+                    fetched = await fetcher.fetch_from_html_file(
+                        html_file,
+                        "https://cdn.discordapp.com/attachments/1/2/transcript-demo.html",
+                    )
+                    parsed = parse_transcript(fetched)
+                    self.assertEqual(len(parsed.messages), 3)
+                    self.assertIn("@donor_one", parsed.messages[0].text)
+                    self.assertIn("@Stocker", parsed.messages[0].text)
+                    self.assertIn("#chat", parsed.messages[1].text)
+                    self.assertTrue(parsed.messages[1].is_edited)
+                    self.assertEqual(parsed.messages[2].reply_to, "M2")
+                    self.assertEqual(len(parsed.launch_links), 1)
+                    self.assertEqual(parsed.launch_links[0].category, "DROP")
+                    self.assertEqual(len(parsed.proofs_links), 1)
+                    self.assertEqual(parsed.proofs_links[0].category, "GW_PROOFS")
+                    self.assertEqual(len(parsed.processed_images), 2)
+                    statuses = {img.filename: img.status for img in parsed.processed_images}
+                    self.assertEqual(statuses["proof.png"], "VERIFIED")
+                    self.assertEqual(statuses["remote.jpg"], "EXPIRED_IMAGE")
+            finally:
+                await fetcher.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

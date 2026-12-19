@@ -6,12 +6,17 @@ import io
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
 from PIL import Image
 
-from bot.ticket_fetcher import DownloadedAttachment, FetchedTranscript
+from bot.ticket_fetcher import (
+    DownloadedAttachment,
+    FetchedTranscript,
+    decode_tickettool_base64_messages,
+)
 from scripts import audit_tools
 
 logger = logging.getLogger(__name__)
@@ -30,6 +35,9 @@ _SKIP_IMG_SUBSTRINGS = (
     "twemoji.maxcdn.com",
 )
 _REPLY_ID_RE = re.compile(r"reply\s+to\s+message\s*\((\d+)\)", re.IGNORECASE)
+_USER_MENTION_RE = re.compile(r"<@!?(\d+)>")
+_ROLE_MENTION_RE = re.compile(r"<@&(\d+)>")
+_CHANNEL_MENTION_RE = re.compile(r"<#(\d+)>")
 
 
 @dataclass
@@ -348,6 +356,160 @@ def _parse_discord_web_components(soup: BeautifulSoup) -> list[dict[str, Any]]:
     return raw_messages
 
 
+def _parse_tickettool_base64_json(html: str) -> list[dict[str, Any]]:
+    """Parse Ticket Tool's embedded Base64 JSON `<Base-Transcript>` payload (`let messages = "..."`)."""
+    decoded_msgs = decode_tickettool_base64_messages(html)
+    if not decoded_msgs:
+        return []
+
+    # Build a global lookup table for resolving <@user>, <@&role>, and <#channel> mentions
+    mention_map: dict[str, str] = {}
+    for msg in decoded_msgs:
+        uid = str(msg.get("user_id") or "").strip()
+        uname = str(msg.get("username") or msg.get("nick") or "").strip()
+        if uid and uname and uid not in mention_map:
+            mention_map[uid] = uname
+        ddata = msg.get("discordData")
+        if isinstance(ddata, dict):
+            for entity_id, meta in ddata.items():
+                if not isinstance(meta, dict):
+                    continue
+                label = str(meta.get("name") or meta.get("nick") or "").strip()
+                if label:
+                    mention_map[str(entity_id)] = label
+
+    def _resolve_mentions(text: str) -> str:
+        if not text:
+            return ""
+        out = _USER_MENTION_RE.sub(
+            lambda m: f"@{mention_map[m.group(1)]}" if m.group(1) in mention_map else m.group(0),
+            text,
+        )
+        out = _ROLE_MENTION_RE.sub(
+            lambda m: f"@{mention_map[m.group(1)]}" if m.group(1) in mention_map else m.group(0),
+            out,
+        )
+        out = _CHANNEL_MENTION_RE.sub(
+            lambda m: f"#{mention_map[m.group(1)]}" if m.group(1) in mention_map else m.group(0),
+            out,
+        )
+        return out
+
+    id_to_ref: dict[str, str] = {}
+    for idx, msg in enumerate(decoded_msgs, start=1):
+        mid = str(msg.get("id") or "").strip()
+        if mid:
+            id_to_ref[mid] = f"M{idx}"
+
+    raw_messages: list[dict[str, Any]] = []
+    for idx, msg in enumerate(decoded_msgs, start=1):
+        author = str(msg.get("username") or msg.get("nick") or "Unknown").strip()
+        is_bot = bool(msg.get("bot"))
+
+        ts: str | None = None
+        created = msg.get("created")
+        if isinstance(created, (int, float)) and created > 0:
+            sec = float(created) / 1000.0 if created > 1e11 else float(created)
+            try:
+                ts = (
+                    datetime.fromtimestamp(sec, tz=timezone.utc)
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+            except Exception:
+                ts = None
+        elif isinstance(created, str) and created.strip():
+            ts = created.strip()
+
+        edited = bool(msg.get("edited"))
+
+        reply_to: str | None = None
+        ref_obj = msg.get("reference")
+        if isinstance(ref_obj, dict) and ref_obj.get("message"):
+            target_id = str(ref_obj["message"]).strip()
+            reply_to = id_to_ref.get(target_id, f"message {target_id}")
+
+        text = _clean_text(_resolve_mentions(str(msg.get("content") or "")))
+
+        embed_texts: list[str] = []
+        img_srcs: list[str] = []
+        seen_imgs: set[str] = set()
+
+        def _add_img(src: str) -> None:
+            cleaned_src = (src or "").strip()
+            if not cleaned_src or cleaned_src in seen_imgs:
+                return
+            lower = cleaned_src.lower()
+            if any(skip in lower for skip in _SKIP_IMG_SUBSTRINGS):
+                return
+            seen_imgs.add(cleaned_src)
+            img_srcs.append(cleaned_src)
+
+        for emb in msg.get("embeds") or []:
+            if not isinstance(emb, dict):
+                continue
+            parts: list[str] = []
+            emb_author = emb.get("author")
+            if isinstance(emb_author, dict) and emb_author.get("name"):
+                parts.append(str(emb_author["name"]))
+            if emb.get("title"):
+                parts.append(str(emb["title"]))
+            if emb.get("description"):
+                parts.append(str(emb["description"]))
+            for fld in emb.get("fields") or []:
+                if not isinstance(fld, dict):
+                    continue
+                fname = str(fld.get("name") or "").strip()
+                fval = str(fld.get("value") or "").strip()
+                if fname and fval:
+                    parts.append(f"{fname}: {fval}")
+                elif fval or fname:
+                    parts.append(fval or fname)
+            emb_footer = emb.get("footer")
+            if isinstance(emb_footer, dict) and emb_footer.get("text"):
+                parts.append(str(emb_footer["text"]))
+            emb_txt = _clean_text(_resolve_mentions("\n".join(parts)))
+            if emb_txt:
+                embed_texts.append(emb_txt)
+            for img_field in ("image", "thumbnail"):
+                img_obj = emb.get(img_field)
+                if isinstance(img_obj, dict) and img_obj.get("url"):
+                    _add_img(str(img_obj["url"]))
+
+        msg_id = str(msg.get("id") or f"m{idx}")
+        for att_idx, att in enumerate(msg.get("attachments") or [], start=1):
+            if not isinstance(att, dict):
+                continue
+            att_url = str(att.get("url") or "").strip()
+            att_name = str(att.get("name") or "").strip()
+            has_b64 = bool(str(att.get("base64") or "").strip())
+            if has_b64:
+                key = att_url or f"inline://{msg_id}/{att_idx}/{att_name or f'attachment_{idx}_{att_idx}.png'}"
+                _add_img(key)
+            elif att_url:
+                path_lower = att_url.split("?")[0].lower()
+                name_lower = att_name.lower()
+                if path_lower.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")) or name_lower.endswith(
+                    (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+                ):
+                    _add_img(att_url)
+
+        raw_messages.append(
+            {
+                "author": author,
+                "is_bot": is_bot,
+                "timestamp": ts,
+                "is_edited": edited,
+                "reply_to": reply_to,
+                "text": text,
+                "embeds": embed_texts,
+                "img_srcs": img_srcs,
+            }
+        )
+    return raw_messages
+
+
 def parse_transcript(fetched: FetchedTranscript) -> ParsedTranscript:
     """Deterministically parse HTML transcript into structured messages, signals, and optimized images."""
     soup = BeautifulSoup(fetched.html, "lxml")
@@ -355,6 +517,8 @@ def parse_transcript(fetched: FetchedTranscript) -> ParsedTranscript:
     raw_msgs = _parse_chatlog_groups(soup)
     if not raw_msgs:
         raw_msgs = _parse_discord_web_components(soup)
+    if not raw_msgs:
+        raw_msgs = _parse_tickettool_base64_json(fetched.html)
 
     messages: list[TranscriptMessage] = []
     discord_links: list[ExtractedDiscordLink] = []

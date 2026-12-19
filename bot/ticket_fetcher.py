@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html as html_lib
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -40,6 +42,118 @@ _SKIP_IMG_SUBSTRINGS = (
     "/embed/avatars/",
     "twemoji.maxcdn.com",
 )
+
+_TT_B64_MESSAGES_RE = re.compile(
+    r"""\b(?:let|var|const)\s+messages\s*=\s*["']([A-Za-z0-9+/=\s]+)["']""",
+    re.IGNORECASE,
+)
+
+
+def decode_tickettool_base64_messages(html: str) -> list[dict[str, Any]]:
+    """Decode Ticket Tool's embedded Base64 JSON `let messages = "..."` payload if present."""
+    match = _TT_B64_MESSAGES_RE.search(html or "")
+    if not match:
+        return []
+    b64_payload = re.sub(r"\s+", "", match.group(1))
+    if not b64_payload:
+        return []
+    pad = (-len(b64_payload)) % 4
+    if pad:
+        b64_payload += "=" * pad
+    try:
+        raw_json = base64.b64decode(b64_payload).decode("utf-8", errors="replace")
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, list):
+            return [m for m in parsed if isinstance(m, dict)]
+    except Exception as exc:
+        logger.warning("Failed decoding Ticket Tool Base64 messages payload: %s", exc)
+    return []
+
+
+def _decode_inline_base64_image(raw_b64: str) -> tuple[bytes | None, str]:
+    """Decode an inline Ticket Tool attachment `base64` string (data URL or raw base64)."""
+    val = (raw_b64 or "").strip()
+    if not val:
+        return None, ""
+    content_type = "image/png"
+    if val.startswith("data:"):
+        header, _, b64_part = val.partition(",")
+        if ";" in header:
+            ct = header[5:].split(";", 1)[0].strip()
+            if ct:
+                content_type = ct
+        val = b64_part.strip()
+    if not val:
+        return None, ""
+    pad = (-len(val)) % 4
+    if pad:
+        val += "=" * pad
+    try:
+        return base64.b64decode(val), content_type
+    except Exception:
+        return None, ""
+
+
+def _extract_base64_transcript_attachments(
+    html: str, *, limit: int = 25
+) -> tuple[list[str], dict[str, DownloadedAttachment]]:
+    """Extract remote attachment URLs and inline Base64 images from Ticket Tool's JSON payload."""
+    messages = decode_tickettool_base64_messages(html)
+    if not messages:
+        return [], {}
+
+    remote_urls: list[str] = []
+    seen_urls: set[str] = set()
+    inline_attachments: dict[str, DownloadedAttachment] = {}
+
+    def _add_remote(raw_url: str) -> None:
+        url = html_lib.unescape(raw_url or "").strip()
+        if not url or url in seen_urls or not url.lower().startswith(("http://", "https://")):
+            return
+        lower = url.lower()
+        if any(skip in lower for skip in _SKIP_IMG_SUBSTRINGS):
+            return
+        seen_urls.add(url)
+        remote_urls.append(url)
+
+    for idx, msg in enumerate(messages, start=1):
+        msg_id = str(msg.get("id") or f"m{idx}")
+        for att_idx, att in enumerate(msg.get("attachments") or [], start=1):
+            if not isinstance(att, dict):
+                continue
+            att_url = str(att.get("url") or "").strip()
+            att_name = str(att.get("name") or "").strip() or (
+                _filename_from_url(att_url) if att_url else f"attachment_{idx}_{att_idx}.png"
+            )
+            inline_b64 = str(att.get("base64") or "").strip()
+            if inline_b64:
+                raw_bytes, ct = _decode_inline_base64_image(inline_b64)
+                if raw_bytes and _is_probable_image(att_name, ct):
+                    key = att_url or f"inline://{msg_id}/{att_idx}/{att_name}"
+                    inline_attachments[key] = DownloadedAttachment(
+                        url=key,
+                        filename=att_name,
+                        status="VERIFIED",
+                        content_type=ct,
+                        data=raw_bytes,
+                    )
+                    continue
+            if att_url and _is_probable_image(att_url, ""):
+                _add_remote(att_url)
+                if len(remote_urls) + len(inline_attachments) >= limit:
+                    return remote_urls, inline_attachments
+
+        for emb in msg.get("embeds") or []:
+            if not isinstance(emb, dict):
+                continue
+            for img_field in ("image", "thumbnail"):
+                img_obj = emb.get(img_field)
+                if isinstance(img_obj, dict) and img_obj.get("url"):
+                    _add_remote(str(img_obj["url"]))
+                    if len(remote_urls) + len(inline_attachments) >= limit:
+                        return remote_urls, inline_attachments
+
+    return remote_urls, inline_attachments
 
 
 def _extract_attachment_image_urls(html: str, *, limit: int = 25) -> list[str]:
@@ -212,7 +326,10 @@ class TicketFetcher:
         parsed = audit_tools.parse_ticket_url(url)
         html = html_path.read_text(encoding="utf-8", errors="replace")
         image_urls = _extract_attachment_image_urls(html, limit=25)
-        attachments = await self._download_images_parallel(image_urls)
+        b64_urls, inline_attachments = _extract_base64_transcript_attachments(html, limit=25)
+        combined_urls = list(dict.fromkeys([*image_urls, *b64_urls]))[:25]
+        attachments = await self._download_images_parallel(combined_urls)
+        attachments.update(inline_attachments)
 
         return FetchedTranscript(
             url=parsed["url"],
@@ -287,9 +404,9 @@ class TicketFetcher:
                 logger.info("Fetching Ticket Tool transcript: %s", parsed["channel_id"])
                 await page.goto(parsed["url"], wait_until="domcontentloaded", timeout=35_000)
 
-                # Wait explicitly for the api.tickettool.xyz transcript iframe (fast 100ms polling)
+                # Wait explicitly for the api.tickettool.xyz transcript iframe (200ms polling, up to ~25s)
                 target_frame = None
-                for attempt in range(150):  # up to ~15s total
+                for attempt in range(125):  # up to ~25s total (covers cold-start on 1 GB VPS)
                     for frame in page.frames:
                         if "api.tickettool.xyz" in frame.url.lower():
                             target_frame = frame
@@ -297,8 +414,8 @@ class TicketFetcher:
                     if target_frame is not None:
                         break
 
-                    # Wait at least 2.5s for Ticket Tool's SPA to validate cookies before assuming login is required
-                    if attempt >= 25 and attempt % 5 == 0:
+                    # Wait at least 3s for Ticket Tool's SPA to validate cookies before assuming login is required
+                    if attempt >= 15 and attempt % 5 == 0:
                         page_url_lower = page.url.lower()
                         body_preview = ""
                         try:
@@ -310,7 +427,7 @@ class TicketFetcher:
                                 "Ticket Tool session expired ('Login Required'). "
                                 "Refresh cookies via `scripts/push-auth.ps1` (or `python -m bot.auth_login`)."
                             )
-                    await page.wait_for_timeout(100)
+                    await page.wait_for_timeout(200)
 
                 if target_frame is None:
                     # Final check for login state before falling back to main frame
@@ -326,7 +443,7 @@ class TicketFetcher:
                     target_frame = page.main_frame
 
                 try:
-                    await target_frame.wait_for_selector(".chatlog__message-group, discord-message", timeout=8_000)
+                    await target_frame.wait_for_selector(".chatlog__message-group, discord-message", timeout=12_000)
                 except Exception:
                     pass
 
@@ -337,11 +454,14 @@ class TicketFetcher:
 
                 html = await target_frame.content()
                 image_urls = _extract_attachment_image_urls(html, limit=25)
+                b64_urls, inline_attachments = _extract_base64_transcript_attachments(html, limit=25)
+                combined_urls = list(dict.fromkeys([*image_urls, *b64_urls]))[:25]
                 attachments = await self._download_images_parallel(
-                    image_urls,
+                    combined_urls,
                     max_concurrency=6,
                     context=context,
                 )
+                attachments.update(inline_attachments)
 
                 return FetchedTranscript(
                     url=parsed["url"],
