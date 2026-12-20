@@ -69,7 +69,13 @@ def build_summary_embed(result: AuditRunResult) -> discord.Embed:
     if min_shark is not None:
         val_parts.append(f"Min: **{min_shark:.2f}** Shark")
     if tot_frost is not None:
-        val_parts.append(f"Total: **{tot_frost:.4f}** Frost")
+        elve_frost = audit_tools.elvebredd_frost_round(tot_frost)
+        if elve_frost is not None and abs(elve_frost - float(tot_frost)) >= 0.00005:
+            val_parts.append(f"Total: **{elve_frost:.2f}** Frost ({float(tot_frost):.4f} exact)")
+        elif elve_frost is not None:
+            val_parts.append(f"Total: **{elve_frost:.2f}** Frost")
+        else:
+            val_parts.append(f"Total: **{tot_frost:.4f}** Frost")
     if not val_parts:
         val_parts.append(rec.get("form_details", {}).get("item_category", "N/A"))
     embed.add_field(name="Valuation", value=" • ".join(val_parts), inline=True)

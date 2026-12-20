@@ -419,6 +419,77 @@ class TestValuationAndRulesMath(unittest.TestCase):
         self.assertEqual(res_7d_high["checks"]["R4"]["status"], "PASS")
         self.assertEqual(res_7d_high["checks"]["R9"]["status"], "PASS")
 
+    def test_elvebredd_two_decimal_frost_rounding_and_r9_inclusive(self) -> None:
+        # Helper rounding & display checks
+        self.assertEqual(at.elvebredd_frost_round(32.55 / 335.0), 0.1)
+        self.assertEqual(at.elvebredd_frost_round(0.095), 0.1)
+        self.assertEqual(at.elvebredd_frost_round(0.0949), 0.09)
+        self.assertEqual(at.elvebredd_frost_round(0.295), 0.3)
+        self.assertEqual(at.format_frost_display(32.55 / 335.0), "0.10 Frost (0.0972 exact)")
+        self.assertEqual(at.format_frost_display(0.1), "0.10 Frost")
+
+        # Ticket 1584286952839184457: FR Turtle (31.0) + FR Axolotl (1.55) = 32.55 / 335 = 0.097164 -> 0.10 Elvebredd Frost
+        # -> R9 (>= 0.1) PASSES, R6 Always Hold (>= 0.1) TRIGGERS!
+        res_khip = at.evaluate_math(
+            self._base_math_payload(
+                duration_minutes=4320,
+                claim_time_minutes=1440,
+                is_drawing=True,
+                frost_dragon_shark_value=335.0,
+                per_winner_payouts=[
+                    {
+                        "winner_index": 1,
+                        "items": [
+                            {"name": "Turtle", "variant": "Normal", "potions": "FR", "quantity": 1, "unit_shark_value": 31.0},
+                            {"name": "Axolotl", "variant": "Normal", "potions": "FR", "quantity": 1, "unit_shark_value": 1.55},
+                        ],
+                    }
+                ],
+            )
+        )
+        self.assertEqual(res_khip["elvebredd_min_winner_frost_value"], 0.1)
+        self.assertEqual(res_khip["elvebredd_total_frost_value"], 0.1)
+        self.assertEqual(res_khip["checks"]["R9"]["status"], "PASS")
+        self.assertIn("0.10 Frost (0.0972 exact)", res_khip["checks"]["R9"]["reason"])
+        self.assertTrue(res_khip["checks"]["R6_computable"]["hold_required"])
+
+        # Exact 0.10 Frost passes R9 (>= 0.1), while 0.094 (rounds to 0.09) fails R9 and does not trigger R6 hold
+        res_exact_010 = at.evaluate_math(
+            self._base_math_payload(
+                is_drawing=True,
+                per_winner_payouts=[{"winner_index": 1, "items": [{"quantity": 1, "unit_shark_value": 10.0}]}],
+            )
+        )
+        self.assertEqual(res_exact_010["checks"]["R9"]["status"], "PASS")
+
+        res_low_0094 = at.evaluate_math(
+            self._base_math_payload(
+                is_drawing=True,
+                per_winner_payouts=[{"winner_index": 1, "items": [{"quantity": 1, "unit_shark_value": 9.4}]}],
+            )
+        )
+        self.assertEqual(res_low_0094["checks"]["R9"]["status"], "FAIL")
+        self.assertFalse(res_low_0094["checks"]["R6_computable"]["hold_required"])
+
+        # R4 7-day duration boundary: 0.295 rounds to 0.30 (PASS), 0.294 rounds to 0.29 (FAIL)
+        res_r4_pass = at.evaluate_math(
+            self._base_math_payload(
+                duration_minutes=10080,
+                claim_time_minutes=720,
+                per_winner_payouts=[{"winner_index": 1, "items": [{"quantity": 1, "unit_shark_value": 29.5}]}],
+            )
+        )
+        self.assertEqual(res_r4_pass["checks"]["R4"]["status"], "PASS")
+
+        res_r4_fail = at.evaluate_math(
+            self._base_math_payload(
+                duration_minutes=10080,
+                claim_time_minutes=720,
+                per_winner_payouts=[{"winner_index": 1, "items": [{"quantity": 1, "unit_shark_value": 29.4}]}],
+            )
+        )
+        self.assertEqual(res_r4_fail["checks"]["R4"]["status"], "FAIL")
+
     def test_robux_house_nitro_and_19_items(self) -> None:
         drop_link = "https://discord.com/channels/1128017896648491068/1171493032902787183/1"
         gw_link = "https://discord.com/channels/1128017896648491068/1131276440839659580/1"
@@ -583,8 +654,8 @@ class TestValuationAndRulesMath(unittest.TestCase):
             self.assertEqual(at.cache_get(cache_file, "Ride Pot", "Normal", "NP")["status"], "HIT")
             self.assertEqual(at.normalize_item_key("Fly Potion", "Normal", "NP"), "fly_a_pet_potion_forever|Normal|NP")
 
-            # 33.4 / 335 = 0.099701... < 0.1 -> should NOT trigger R6, SHOULD trigger needs_value_updates_check
-            near_hold = at.evaluate_math(
+            # 33.4 / 335 = 0.099701... -> rounds to 0.10 on Elvebredd -> SHOULD trigger R6 + needs_value_updates_check
+            near_hold_010 = at.evaluate_math(
                 self._base_math_payload(
                     frost_dragon_shark_value=None,
                     ticket_age_hours=48.0,
@@ -592,9 +663,21 @@ class TestValuationAndRulesMath(unittest.TestCase):
                 ),
                 cache_file=cache_file,
             )
-            self.assertEqual(near_hold["frost_dragon_shark_value"], 335.0)
-            self.assertFalse(near_hold["checks"]["R6_computable"]["hold_required"])
-            self.assertTrue(near_hold["needs_value_updates_check"])
+            self.assertEqual(near_hold_010["frost_dragon_shark_value"], 335.0)
+            self.assertTrue(near_hold_010["checks"]["R6_computable"]["hold_required"])
+            self.assertTrue(near_hold_010["needs_value_updates_check"])
+
+            # 31.0 / 335 = 0.092537... -> rounds to 0.09 on Elvebredd -> should NOT trigger R6, still near boundary
+            near_hold_009 = at.evaluate_math(
+                self._base_math_payload(
+                    frost_dragon_shark_value=None,
+                    ticket_age_hours=48.0,
+                    per_winner_payouts=[{"winner_index": 1, "items": [{"quantity": 1, "unit_shark_value": 31.0}]}],
+                ),
+                cache_file=cache_file,
+            )
+            self.assertFalse(near_hold_009["checks"]["R6_computable"]["hold_required"])
+            self.assertTrue(near_hold_009["needs_value_updates_check"])
 
     def test_roles_robux_gc_usd_and_closeout_rules(self) -> None:
         gw_link = "https://discord.com/channels/1128017896648491068/1131276440839659580/1"

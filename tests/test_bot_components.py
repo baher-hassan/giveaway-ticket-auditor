@@ -3134,6 +3134,54 @@ class TestStaffDraftClaimTimeReconciliation(unittest.TestCase):
         )
         self.assertIn("Claim time: 24 hours", rubric)
 
+    def test_summary_embed_displays_elvebredd_frost_and_exact(self) -> None:
+        from bot.pipeline import AuditRunResult
+
+        def _make_result(total_frost: float) -> AuditRunResult:
+            rec = {
+                "ticket": {
+                    "channel_id": "1584286952839184457",
+                    "slug": "transcript-khipperity-.html",
+                    "url": SAMPLE_URL,
+                    "donor": {"username": "khippers"},
+                    "staff": [{"username": "alwaysmars"}],
+                    "requested_type": "GIVEAWAY",
+                    "posted_channel_category": "GIVEAWAY",
+                },
+                "form_details": {"item_category": "ADOPT_ME"},
+                "valuation": {
+                    "min_winner_shark_value": 32.55,
+                    "total_frost_value": total_frost,
+                    "computed_category": "GIVEAWAY",
+                },
+                "rule_results": [],
+                "verdict": {
+                    "overall": "PASS",
+                    "summary": "PASS: GIVEAWAY.",
+                    "not_visible_rules": [],
+                },
+            }
+            return AuditRunResult(
+                channel_id="1584286952839184457",
+                record=rec,
+                json_path=Path("audits/1584286952839184457.json"),
+                tokens_in=100,
+                tokens_out=50,
+                latency_ms=1000,
+                model_used="gemini-2.5-flash",
+                escalated=False,
+                math_result={},
+            )
+
+        emb_rounded = build_summary_embed(_make_result(0.097164))
+        val_field = next(f for f in emb_rounded.fields if f.name == "Valuation")
+        self.assertIn("Total: **0.10** Frost (0.0972 exact)", val_field.value or "")
+
+        emb_exact = build_summary_embed(_make_result(0.1))
+        val_field_exact = next(f for f in emb_exact.fields if f.name == "Valuation")
+        self.assertIn("Total: **0.10** Frost", val_field_exact.value or "")
+        self.assertNotIn("exact", val_field_exact.value or "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -103,25 +103,66 @@ async function checkHostPermissions() {
 }
 
 async function hydrate() {
-  await checkHostPermissions();
-  const stored = await browser.storage.local.get([
-    "endpointUrl",
-    "token",
-    "paused",
-    "autoCloseTab",
-    "runtimeState",
-    "recentLog"
-  ]);
+  els.endpointUrl.disabled = true;
+  els.token.disabled = true;
+  els.saveBtn.disabled = true;
+  try {
+    await checkHostPermissions();
+    const stored = await browser.storage.local.get([
+      "endpointUrl",
+      "token",
+      "paused",
+      "autoCloseTab",
+      "runtimeState",
+      "recentLog"
+    ]);
 
-  els.endpointUrl.value = stored.endpointUrl || "http://127.0.0.1:8765";
-  els.token.value = stored.token || "";
-  els.autoCloseTab.checked = stored.autoCloseTab !== false;
+    let endpointUrl = String(stored.endpointUrl || "").trim();
+    let token = String(stored.token || "").trim();
+    let autoCloseTab = stored.autoCloseTab;
 
-  renderState(stored.runtimeState || {}, Boolean(stored.paused));
-  renderLog(Array.isArray(stored.recentLog) ? stored.recentLog : []);
+    // Auto-restore from browser.storage.sync backup if storage.local was cleared
+    if (!token || !endpointUrl) {
+      try {
+        if (browser.storage && browser.storage.sync) {
+          const synced = await browser.storage.sync.get(["endpointUrl", "token", "autoCloseTab", "clientId"]);
+          const recoverPatch = {};
+          if (!endpointUrl && typeof synced.endpointUrl === "string" && synced.endpointUrl.trim()) {
+            endpointUrl = synced.endpointUrl.trim();
+            recoverPatch.endpointUrl = endpointUrl;
+          }
+          if (!token && typeof synced.token === "string" && synced.token.trim()) {
+            token = synced.token.trim();
+            recoverPatch.token = token;
+          }
+          if (autoCloseTab === undefined && typeof synced.autoCloseTab === "boolean") {
+            autoCloseTab = synced.autoCloseTab;
+            recoverPatch.autoCloseTab = autoCloseTab;
+          }
+          if (typeof synced.clientId === "string" && synced.clientId.trim()) {
+            recoverPatch.clientId = synced.clientId.trim();
+          }
+          if (Object.keys(recoverPatch).length > 0) {
+            await browser.storage.local.set(recoverPatch);
+          }
+        }
+      } catch (_) {}
+    }
 
-  if (stored.runtimeState && stored.runtimeState.error) {
-    setFeedback(stored.runtimeState.error, "err");
+    els.endpointUrl.value = endpointUrl || "http://127.0.0.1:8765";
+    els.token.value = token;
+    els.autoCloseTab.checked = autoCloseTab !== false;
+
+    renderState(stored.runtimeState || {}, Boolean(stored.paused));
+    renderLog(Array.isArray(stored.recentLog) ? stored.recentLog : []);
+
+    if (stored.runtimeState && stored.runtimeState.error) {
+      setFeedback(stored.runtimeState.error, "err");
+    }
+  } finally {
+    els.endpointUrl.disabled = false;
+    els.token.disabled = false;
+    els.saveBtn.disabled = false;
   }
 }
 
@@ -145,13 +186,19 @@ els.toggleTokenVis.addEventListener("click", () => {
 });
 
 els.saveBtn.addEventListener("click", async () => {
+  const endpointUrl = els.endpointUrl.value.trim();
+  const token = els.token.value.trim();
+  if (!endpointUrl || !token) {
+    setFeedback("Enter both Bridge Endpoint URL and Bearer Token.", "err");
+    return;
+  }
   els.saveBtn.disabled = true;
   setFeedback("Connecting WebSocket...");
   try {
     const resp = await browser.runtime.sendMessage({
       type: "SAVE_SETTINGS",
-      endpointUrl: els.endpointUrl.value,
-      token: els.token.value,
+      endpointUrl,
+      token,
       autoCloseTab: els.autoCloseTab.checked
     });
     const st = (resp && resp.state) || {};

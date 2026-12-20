@@ -15,6 +15,7 @@ import re
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone, tzinfo
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -642,6 +643,25 @@ def _round_num(value: float | None, digits: int = 4) -> float | None:
     return round(float(value), digits)
 
 
+def elvebredd_frost_round(value: float | None) -> float | None:
+    """Round an exact Frost value to 2 decimal places (half-up), matching Elvebredd's Frost tab."""
+    if value is None:
+        return None
+    dec = Decimal(f"{float(value):.10f}").quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return float(dec)
+
+
+def format_frost_display(exact_frost: float | None) -> str | None:
+    """Format Frost as Elvebredd 2-decimal primary, with 4-decimal exact in parentheses when different."""
+    if exact_frost is None:
+        return None
+    elve = elvebredd_frost_round(exact_frost)
+    assert elve is not None
+    if abs(elve - float(exact_frost)) >= 0.00005:
+        return f"{elve:.2f} Frost ({float(exact_frost):.4f} exact)"
+    return f"{elve:.2f} Frost"
+
+
 def _resolve_track(requested_type: str, posted_category: str) -> str:
     """Resolve whether ticket is on VIP, STAFF, or REGULAR track."""
     if requested_type in {"VIP_DROP", "VIP_GIVEAWAY"}:
@@ -1134,6 +1154,8 @@ def evaluate_math(
     raw_total_frost = sum(raw_frost_totals) if (raw_frost_totals and not missing_shark) else None
     min_winner_frost = _round_num(raw_min_frost, 6)
     total_frost = _round_num(raw_total_frost, 6)
+    elve_min_frost = elvebredd_frost_round(raw_min_frost)
+    elve_total_frost = elvebredd_frost_round(raw_total_frost)
     min_winner_robux = min(robux_totals) if (robux_totals and not missing_robux) else None
     total_robux = _round_num(sum(robux_totals), 2) if (robux_totals and not missing_robux) else None
 
@@ -1246,19 +1268,20 @@ def evaluate_math(
                         f"for {min_winner_robux} Robux/winner."
                     )
         else:
-            if raw_total_frost is not None:
-                max_dur = 7200 if raw_total_frost < 0.3 else 10080
+            if elve_total_frost is not None and raw_total_frost is not None:
+                max_dur = 7200 if elve_total_frost < 0.3 else 10080
+                frost_disp = format_frost_display(raw_total_frost)
                 if duration_minutes <= max_dur:
                     r4_status = "PASS"
                     r4_reason = (
                         f"Giveaway duration {duration_minutes}m <= {max_dur}m max "
-                        f"(total_frost={total_frost}), {winner_count} winner(s)."
+                        f"({frost_disp}), {winner_count} winner(s)."
                     )
                 else:
                     r4_status = "FAIL"
                     r4_reason = (
                         f"Giveaway duration {duration_minutes}m exceeds {max_dur}m max "
-                        f"(total_frost={total_frost})."
+                        f"({frost_disp})."
                     )
             else:
                 if duration_minutes <= 7200:
@@ -1305,8 +1328,8 @@ def evaluate_math(
 
     # R6: Computable & Role-Based Always Hold Triggers
     hold_triggers: list[str] = []
-    if raw_total_frost is not None and raw_total_frost >= 0.1:
-        hold_triggers.append(f"total_frost_ge_0.1 ({total_frost} >= 0.1)")
+    if elve_total_frost is not None and raw_total_frost is not None and elve_total_frost >= 0.1:
+        hold_triggers.append(f"total_frost_ge_0.1 ({format_frost_display(raw_total_frost)} >= 0.1)")
     if total_item_count is not None and total_item_count > 18:
         hold_triggers.append(f"over_18_items ({total_item_count} > 18)")
     if item_category == "NITRO_OR_DISCORD_SHOP":
@@ -1321,19 +1344,19 @@ def evaluate_math(
         if track == "STAFF" and not role_info["has_staff_access"]:
             hold_triggers.append("no_staff_access")
 
-    # R9: Drawing Giveaway Eligibility (strictly > 0.1 Frost per winner, unrounded)
+    # R9: Drawing Giveaway Eligibility (>= 0.1 Frost per winner using Elvebredd 2-decimal rounding)
     if not is_drawing:
         r9_status = "NOT_APPLICABLE"
         r9_reason = "Not a drawing giveaway."
-    elif raw_min_frost is None:
+    elif elve_min_frost is None or raw_min_frost is None:
         r9_status = "UNCLEAR"
-        r9_reason = "Drawing giveaway requires per-winner > 0.1 Frost Value, but Frost conversion is missing."
-    elif raw_min_frost > 0.1:
+        r9_reason = "Drawing giveaway requires per-winner >= 0.1 Frost Value, but Frost conversion is missing."
+    elif elve_min_frost >= 0.1:
         r9_status = "PASS"
-        r9_reason = f"Drawing giveaway per-winner value {min_winner_frost} Frost > 0.1 Frost."
+        r9_reason = f"Drawing giveaway per-winner value {format_frost_display(raw_min_frost)} >= 0.1 Frost."
     else:
         r9_status = "FAIL"
-        r9_reason = f"Drawing giveaway per-winner value {min_winner_frost} Frost must be strictly > 0.1 Frost."
+        r9_reason = f"Drawing giveaway per-winner value {format_frost_display(raw_min_frost)} must be >= 0.1 Frost."
 
     # Check if Value Updates history lookup is warranted on older Adopt Me tickets
     ticket_age_hours = payload.get("ticket_age_hours")
@@ -1534,6 +1557,8 @@ def evaluate_math(
         "total_shark_value": total_shark,
         "min_winner_frost_value": min_winner_frost,
         "total_frost_value": total_frost,
+        "elvebredd_min_winner_frost_value": elve_min_frost,
+        "elvebredd_total_frost_value": elve_total_frost,
         "min_winner_robux": min_winner_robux,
         "total_robux": total_robux,
         "total_item_count": total_item_count,

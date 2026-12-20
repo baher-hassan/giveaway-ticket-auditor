@@ -5,7 +5,7 @@ const CLOSE_TAB_ALARM = "elvebredd-close-managed-tab";
 const CLOSE_TAB_IDLE_MINUTES = 0.75; // ~45 seconds idle before auto-closing background tab
 const CATALOG_VERSION_CHECK_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
 const CATALOG_VERSION_URL = "https://elvebredd.com/api/pets/get-version";
-const EXT_VERSION = "2.3.0";
+const EXT_VERSION = "2.3.1";
 const MAX_BATCH_SIZE = 8;
 const BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
 
@@ -43,6 +43,22 @@ function enqueuePendingJobs(jobs) {
 
 // --- Storage & Badge Helpers ---
 
+async function readSyncBackup() {
+  try {
+    if (!browser.storage || !browser.storage.sync) return {};
+    return (await browser.storage.sync.get(["endpointUrl", "token", "autoCloseTab", "clientId"])) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+async function writeSyncBackup(patch) {
+  try {
+    if (!browser.storage || !browser.storage.sync) return;
+    await browser.storage.sync.set(patch);
+  } catch (_) {}
+}
+
 async function getSettings() {
   const stored = await browser.storage.local.get([
     "endpointUrl",
@@ -51,18 +67,50 @@ async function getSettings() {
     "autoCloseTab",
     "clientId"
   ]);
-  let clientId = stored.clientId;
+
+  let endpointUrl = String(stored.endpointUrl || "").trim();
+  let token = String(stored.token || "").trim();
+  let autoCloseTab = stored.autoCloseTab;
+  let clientId = String(stored.clientId || "").trim();
+
+  // Auto-restore from browser.storage.sync backup if storage.local was cleared by Firefox
+  if (!token || !endpointUrl) {
+    const synced = await readSyncBackup();
+    const recoverPatch = {};
+    if (!endpointUrl && typeof synced.endpointUrl === "string" && synced.endpointUrl.trim()) {
+      endpointUrl = synced.endpointUrl.trim();
+      recoverPatch.endpointUrl = endpointUrl;
+    }
+    if (!token && typeof synced.token === "string" && synced.token.trim()) {
+      token = synced.token.trim();
+      recoverPatch.token = token;
+    }
+    if (autoCloseTab === undefined && typeof synced.autoCloseTab === "boolean") {
+      autoCloseTab = synced.autoCloseTab;
+      recoverPatch.autoCloseTab = autoCloseTab;
+    }
+    if (!clientId && typeof synced.clientId === "string" && synced.clientId.trim()) {
+      clientId = synced.clientId.trim();
+      recoverPatch.clientId = clientId;
+    }
+    if (Object.keys(recoverPatch).length > 0) {
+      await browser.storage.local.set(recoverPatch);
+    }
+  }
+
   if (!clientId) {
     clientId = `firefox-ext-${Math.random().toString(36).slice(2, 10)}`;
     await browser.storage.local.set({ clientId });
+    if (token && endpointUrl) {
+      await writeSyncBackup({ clientId });
+    }
   }
+
   return {
-    endpointUrl: String(stored.endpointUrl || DEFAULT_SETTINGS.endpointUrl)
-      .trim()
-      .replace(/\/+$/, ""),
-    token: String(stored.token || "").trim(),
+    endpointUrl: (endpointUrl || DEFAULT_SETTINGS.endpointUrl).trim().replace(/\/+$/, ""),
+    token,
     paused: Boolean(stored.paused),
-    autoCloseTab: stored.autoCloseTab !== false,
+    autoCloseTab: autoCloseTab !== false,
     clientId
   };
 }
@@ -852,13 +900,33 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
   if (msg.type === "SAVE_SETTINGS") {
     return (async () => {
-      const patch = {};
-      if (typeof msg.endpointUrl === "string") {
-        patch.endpointUrl = msg.endpointUrl.trim().replace(/\/+$/, "");
+      const incomingUrl =
+        typeof msg.endpointUrl === "string" ? msg.endpointUrl.trim().replace(/\/+$/, "") : "";
+      const incomingToken = typeof msg.token === "string" ? msg.token.trim() : "";
+
+      // Never overwrite stored credentials with empty strings (e.g., pre-hydrate clicks)
+      if (!incomingUrl || !incomingToken) {
+        const cur = await getRuntimeState();
+        return {
+          ok: false,
+          state: { ...cur, error: "Endpoint URL and token cannot be empty." }
+        };
       }
-      if (typeof msg.token === "string") patch.token = msg.token.trim();
-      if (typeof msg.autoCloseTab === "boolean") patch.autoCloseTab = msg.autoCloseTab;
+
+      const existing = await getSettings();
+      const patch = {
+        endpointUrl: incomingUrl,
+        token: incomingToken,
+        clientId: existing.clientId
+      };
+      if (typeof msg.autoCloseTab === "boolean") {
+        patch.autoCloseTab = msg.autoCloseTab;
+      } else {
+        patch.autoCloseTab = existing.autoCloseTab;
+      }
+
       await browser.storage.local.set(patch);
+      await writeSyncBackup(patch);
       await ensureWatchdog();
       const st = await checkNowAndClaim();
       return { ok: true, state: st };

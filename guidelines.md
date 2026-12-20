@@ -12,7 +12,7 @@
    - If `?gform2` was **not** run (legacy transcripts or user pasted form directly) and role metadata does not appear in chat, mark role-dependent rules (`R6` level/ban/VIP-access, `R3` gift card role, `R10` staff role) as `NOT_VISIBLE_IN_TRANSCRIPT` rather than `FAIL` or `UNCLEAR`.
    - **Open-ticket count (`> 2` open tickets)** is manually checked outside transcripts and is **never** a reason to mark `R6` as `NOT_VISIBLE_IN_TRANSCRIPT` or `FAIL`.
 3. **Main Staff Attribution:** In `ticket.staff`, list only the **MAIN staff** member(s) who reviewed, drafted, held, or launched the ticket (do not list staff who only made a minor contribution such as pasting a winner's ticket ID days later).
-4. **Zero Leniency on Exact Thresholds & `FR` Frost Baseline:** Value floors are strict (`0.39` Shark is disqualified — never round up to `0.40`; `4.99` Shark is a Drop — never round up to `5.00`). For Frost conversions (`R4`, `R6`, `R9`), `1.0` Frost Value is **`FR` Frost Dragon** (`Frost Dragon`, Normal, `FR`), never `NP`. Keep exact unrounded `Shark / FR_Frost_Dragon` math for threshold checks (`0.1`, `0.3`), rounding only for display.
+4. **Zero Leniency on Exact Shark Thresholds & Elvebredd Frost Rounding:** Shark value floors are strict (`0.39` Shark is disqualified — never round up to `0.40`; `4.99` Shark is a Drop — never round up to `5.00`). For Frost conversions (`R4`, `R6`, `R9`), `1.0` Frost Value is **`FR` Frost Dragon** (`Frost Dragon`, Normal, `FR`), never `NP`. Match Elvebredd's Frost calculator tab by summing exact Shark values, dividing by `FR` Frost Dragon, and rounding half-up to 2 decimal places (`round_half_up(sum_shark / FR_Frost_Dragon, 2)` — e.g., `32.55 / 335 = 0.0972` displays and evaluates as `0.10` Frost).
 5. **Authoritative Discord Channel Map (Guild `1128017896648491068`):**
    - **DROP:** `1171493032902787183` (`https://discord.com/channels/1128017896648491068/1171493032902787183`)
    - **GIVEAWAY:** `1131276440839659580` (`https://discord.com/channels/1128017896648491068/1131276440839659580`)
@@ -128,7 +128,7 @@
 - **Title:** Always Hold Triggers & Proof
 - **Severity:** `CRITICAL`
 - **Applies When:** Every accepted Drop or Giveaway:
-  - `(a)` Total prize pool `>= 0.1` Frost Value (using **`FR` Frost Dragon**, exact unrounded math) (computable).
+  - `(a)` Total prize pool `>= 0.1` Frost Value (using **`FR` Frost Dragon**, Elvebredd 2-decimal rounded) (computable).
   - `(b)` Over `18` items/pets (`19+` total items) (computable).
   - `(c)` Discord Nitro or Discord Profile Effects (must be held via the host sending the links in staff's DMs) (computable).
   - `(d)` Host is **strictly below server Level 10** (`< Level 10`, i.e., no `@Level 10` or higher role in `?gform2` `Roles:` — Level 10 itself does **not** require a hold).
@@ -190,13 +190,13 @@
 - **Applies When:** Any Drop or Giveaway whose final requirement involves drawing / art.
 - **Pass Criteria:** All four conditions hold:
   1. Target channel is `#art` (`#⌞🍹⌝﹒art` / `#⌊🎨⌉art`).
-  2. **Per-winner** prize value is strictly **`> 0.1` Frost Value** (`min_winner_frost_value > 0.1`).
+  2. **Per-winner** prize value is **`>= 0.1` Frost Value** (using Elvebredd's 2-decimal rounded Frost value).
   3. Requirement/rules state the winner **must prove the art is theirs** upon claiming.
   4. Requirement/rules explicitly state that **any use of AI or tracing is strictly prohibited**.
-- **Fail Criteria:** Staff approves/launches a drawing requirement outside `#art`, with per-winner value `<= 0.1` Frost Value, or without both ownership proof on claim and the AI/tracing prohibition stated.
+- **Fail Criteria:** Staff approves/launches a drawing requirement outside `#art`, with per-winner Elvebredd Frost value `< 0.1`, or without both ownership proof on claim and the AI/tracing prohibition stated.
 - **Unclear / Visibility Rules:** If Frost value cannot be computed (e.g., non-Adopt-Me prize without Frost equivalent), mark `UNCLEAR`.
-- **Evidence Required:** Final giveaway draft text + `evaluate-math` `min_winner_frost_value`.
-- **False Positives to Avoid:** Remember drawing eligibility (`> 0.1` Frost) is **per winner** (unlike Always Hold which is total pool `>= 0.1` Frost).
+- **Evidence Required:** Final giveaway draft text + `evaluate-math` `min_winner_frost_value` / Elvebredd 2-decimal Frost value.
+- **False Positives to Avoid:** Remember drawing eligibility (`>= 0.1` Frost) is **per winner** (unlike Always Hold which is total pool `>= 0.1` Frost).
 
 ### R10 — Profile / Status / Acting Requirements
 - **Rule ID:** `R10`

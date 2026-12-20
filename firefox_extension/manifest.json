@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Elvebredd Price Bridge (Giveaway Auditor)",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Resolves Adopt Me Shark values on demand in a background Elvebredd calculator tab over WebSocket for the Giveaway Ticket Auditor Discord bot.",
   "browser_specific_settings": {
     "gecko": {
