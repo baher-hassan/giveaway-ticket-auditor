@@ -21,6 +21,7 @@ from discord import app_commands
 from bot.auth_login import inspect_auth_state
 from bot.browser_manager import BrowserManager
 from bot.config import BotConfig, load_config
+from bot.dm_command import register_dm_command
 from bot.elvebredd_client import ElvebreddClient, ElvebreddPricePendingError
 from bot.embeds import (
     build_ephemeral_summary,
@@ -31,6 +32,7 @@ from bot.embeds import (
 from bot.llm_auditor import DailyQuotaExceededError, GeminiAuditor
 from bot.pipeline import AuditPipeline, AuditRunResult
 from bot.price_bridge import PriceBridgeServer
+from bot.restart_command import register_restart_command
 from bot.storage import AuditStore
 from bot.ticket_fetcher import TicketFetcher, TicketToolAuthExpiredError
 from scripts import audit_tools
@@ -1758,6 +1760,13 @@ class TicketAuditorBot(discord.Client):
         ) -> list[app_commands.Choice[str]]:
             matches = self.store.search_cached_item_names(current, limit=25)
             return [app_commands.Choice(name=m[:100], value=m[:100]) for m in matches]
+
+        register_dm_command(self.tree)
+        register_restart_command(
+            self.tree,
+            is_allowed=self._is_allowed,
+            get_log_channel=self._get_log_channel,
+        )
 
     async def _finalize_batch_report(
         self, futures: list[asyncio.Future[_QueuedJobOutcome]]
