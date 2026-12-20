@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 import discord
 
 from bot.pipeline import AuditRunResult
+from scripts import audit_tools
 
 _VERDICT_COLORS: dict[str, int] = {
     "PASS": 0x2ECC71,        # Green
@@ -203,3 +205,153 @@ def build_ephemeral_summary(
     if log_jump_url:
         parts.append(f"📋 **Full Log:** {log_jump_url}")
     return "\n".join(parts)
+
+
+def _format_shark(value: float) -> str:
+    """Format a Shark value compactly without trailing zeros."""
+    v = float(value)
+    if v >= 1000:
+        formatted = f"{v:,.2f}"
+    elif v >= 1:
+        formatted = f"{v:.4f}"
+    else:
+        formatted = f"{v:.4f}"
+    if "." in formatted:
+        formatted = formatted.rstrip("0").rstrip(".")
+    return formatted
+
+
+def _format_frost(shark: float, frost_baseline: float | None) -> str:
+    """Format the Frost equivalent (`shark / frost_baseline`), or empty string if unavailable."""
+    if frost_baseline is None or frost_baseline <= 0:
+        return ""
+    f_val = float(shark) / float(frost_baseline)
+    if f_val <= 0:
+        return "0"
+    if f_val >= 10:
+        txt = f"{f_val:,.2f}".rstrip("0").rstrip(".")
+    elif f_val >= 1:
+        txt = f"{f_val:.2f}".rstrip("0").rstrip(".")
+    elif f_val >= 0.01:
+        txt = f"{f_val:.3f}".rstrip("0").rstrip(".")
+    elif f_val >= 0.0001:
+        txt = f"{f_val:.4f}".rstrip("0").rstrip(".")
+    else:
+        return "<0.0001"
+    return txt
+
+
+def _format_relative_age(updated_iso: str | None) -> str:
+    """Return a concise relative age string (e.g. `2d ago`) when an entry is >24h old."""
+    if not updated_iso:
+        return ""
+    try:
+        dt = audit_tools.parse_iso_dt(updated_iso)
+    except Exception:
+        return ""
+    hours = (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0
+    if hours <= 24.0:
+        return ""
+    if hours < 48.0:
+        return f"cached {int(hours)}h ago"
+    days = int(hours // 24)
+    return f"cached {days}d ago"
+
+
+def build_value_embed(
+    result: dict[str, Any],
+    *,
+    variant: str | None = None,
+    potions: str | None = None,
+) -> discord.Embed:
+    """Build a clean Shark + Frost valuation embed for `/value`."""
+    item_name = str(result.get("item") or result.get("query") or "Unknown Item").strip()
+    raw_query = str(result.get("query") or "").strip()
+    matched_via = result.get("matched_via")
+    variations: dict[tuple[str, str], float] = dict(result.get("variations") or {})
+    frost_baseline: float | None = result.get("frost_baseline")
+    catalog_meta: dict[str, Any] = dict(result.get("catalog_meta") or {})
+
+    sel_var = audit_tools.canonicalize_variant(variant) if variant else None
+    sel_pot = audit_tools.canonicalize_potions(potions) if potions else None
+    var_labels = {"Normal": "Normal", "N": "Neon", "M": "Mega"}
+    pot_labels = {"NP": "No Potion", "R": "Ride", "F": "Fly", "FR": "Fly Ride"}
+
+    desc_lines: list[str] = []
+    if matched_via in {"alias", "fuzzy"} and raw_query and raw_query.lower() != item_name.lower():
+        desc_lines.append(f"*Matched from `{raw_query}`*")
+
+    # Highlight banner if user passed variant and/or potions filter
+    if sel_var and sel_pot:
+        sel_val = variations.get((sel_var, sel_pot))
+        label = f"{var_labels.get(sel_var, sel_var)} {pot_labels.get(sel_pot, sel_pot)} ({sel_var} {sel_pot})"
+        if sel_val is not None:
+            frost_txt = _format_frost(sel_val, frost_baseline)
+            frost_suffix = f" • **{frost_txt}** Frost" if frost_txt else ""
+            desc_lines.append(f"▸ **{label}:** **{_format_shark(sel_val)}** Shark{frost_suffix}")
+        else:
+            desc_lines.append(f"▸ **{label}:** Not listed on Elvebredd")
+    elif sel_var:
+        row_parts: list[str] = []
+        for p in ("NP", "R", "F", "FR"):
+            v = variations.get((sel_var, p))
+            if v is not None:
+                row_parts.append(f"{p}: **{_format_shark(v)}**")
+        if row_parts:
+            desc_lines.append(f"▸ **{var_labels.get(sel_var, sel_var)}:** " + " • ".join(row_parts))
+    elif sel_pot:
+        col_parts: list[str] = []
+        for vr in ("Normal", "N", "M"):
+            v = variations.get((vr, sel_pot))
+            if v is not None:
+                col_parts.append(f"{var_labels[vr]}: **{_format_shark(v)}**")
+        if col_parts:
+            desc_lines.append(f"▸ **{pot_labels.get(sel_pot, sel_pot)} ({sel_pot}):** " + " • ".join(col_parts))
+
+    embed = discord.Embed(
+        title=_truncate(item_name, 256),
+        description="\n".join(desc_lines) if desc_lines else None,
+        color=0x0EA5E9,
+    )
+
+    non_default_keys = [k for k in variations if k != ("Normal", "NP")]
+    if not non_default_keys and ("Normal", "NP") in variations:
+        # Single-variation item (potion, egg, toy, vehicle, pet wear, etc.)
+        base_val = variations[("Normal", "NP")]
+        frost_txt = _format_frost(base_val, frost_baseline)
+        val_str = f"**{_format_shark(base_val)}** Shark"
+        if frost_txt:
+            val_str += f" • **{frost_txt}** Frost"
+        embed.add_field(name="Value", value=val_str, inline=False)
+    else:
+        for vr, title in (("Normal", "Normal"), ("N", "Neon"), ("M", "Mega")):
+            lines: list[str] = []
+            has_any = False
+            for p in ("NP", "R", "F", "FR"):
+                val = variations.get((vr, p))
+                is_selected = (sel_var is None or sel_var == vr) and (sel_pot is None or sel_pot == p) and (
+                    sel_var is not None or sel_pot is not None
+                )
+                prefix = "▸ " if is_selected else ""
+                if val is not None:
+                    has_any = True
+                    frost_txt = _format_frost(val, frost_baseline)
+                    frost_part = f" ({frost_txt} F)" if frost_txt else ""
+                    lines.append(f"{prefix}`{p:<2}` **{_format_shark(val)}**{frost_part}")
+                else:
+                    lines.append(f"{prefix}`{p:<2}` —")
+            if has_any or vr == "Normal":
+                embed.add_field(name=title, value="\n".join(lines), inline=True)
+
+    footer_parts: list[str] = []
+    ver = catalog_meta.get("version")
+    footer_parts.append(f"Elvebredd v{ver}" if ver else "Elvebredd Cache")
+    if frost_baseline is not None:
+        footer_parts.append(f"Frost = {_format_shark(frost_baseline)} Shark")
+        if non_default_keys:
+            footer_parts.append("F = Frost")
+    age_note = _format_relative_age(result.get("updated_at"))
+    if age_note:
+        footer_parts.append(age_note)
+    embed.set_footer(text=" • ".join(footer_parts))
+    return embed

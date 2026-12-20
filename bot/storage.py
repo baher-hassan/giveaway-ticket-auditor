@@ -12,7 +12,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from bot.item_matcher import evaluate_candidates, normalize_slug
+from bot.item_matcher import (
+    CURATED_ITEM_ALIASES,
+    evaluate_candidates,
+    normalize_slug,
+    resolve_curated_alias,
+)
 from scripts import audit_tools
 
 _SCHEMA_SQL = """
@@ -188,6 +193,7 @@ class AuditStore:
         self._conn: sqlite3.Connection | None = None
         self._lock = threading.RLock()
         self._catalog_names_cache: dict[tuple[str, str], list[dict[str, str]]] | None = None
+        self._all_item_names_cache: list[str] | None = None
         self._catalog_meta_cache: dict[str, Any] | None = None
 
     def _open_configured_connection(self) -> sqlite3.Connection:
@@ -268,6 +274,7 @@ class AuditStore:
                     ],
                 )
             self._catalog_names_cache = None
+            self._all_item_names_cache = None
             self._catalog_meta_cache = None
         self.sync_from_stage1_files()
 
@@ -353,6 +360,7 @@ class AuditStore:
         if imported_cache > 0:
             with self._lock:
                 self._catalog_names_cache = None
+                self._all_item_names_cache = None
         return {"imported_audits": imported_audits, "imported_cache": imported_cache}
 
     # --- Audits ---
@@ -949,6 +957,7 @@ class AuditStore:
                         (now_iso, key),
                     )
             self._catalog_names_cache = None
+            self._all_item_names_cache = None
 
             audit_tools.cache_set_batch(
                 self.elvebredd_cache_path,
@@ -1270,6 +1279,7 @@ class AuditStore:
                     (mk, mv, now_iso),
                 )
             self._catalog_names_cache = None
+            self._all_item_names_cache = None
             self._catalog_meta_cache = None
 
         return {
@@ -1280,6 +1290,268 @@ class AuditStore:
             "resolved_requests": len(resolved_items),
             "resolved_items": resolved_items,
             "synced_at": now_iso,
+        }
+
+    def list_all_cached_item_names(self) -> list[str]:
+        """Return all distinct cached item names (in-memory cached, invalidated on cache writes)."""
+        with self._lock:
+            if self._all_item_names_cache is not None:
+                return list(self._all_item_names_cache)
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT item FROM elvebredd_cache WHERE item != '' ORDER BY item COLLATE NOCASE ASC"
+                ).fetchall()
+            names = [str(r["item"]).strip() for r in rows if r["item"] and str(r["item"]).strip()]
+            self._all_item_names_cache = names
+            return list(names)
+
+    def search_cached_item_names(self, query: str, *, limit: int = 25) -> list[str]:
+        """Fast in-memory prefix/alias/substring search for Discord `/value` autocomplete."""
+        max_out = max(1, min(25, int(limit)))
+        names = self.list_all_cached_item_names()
+        if not names:
+            return []
+
+        lower_to_canon: dict[str, str] = {}
+        for n in names:
+            lower_to_canon.setdefault(n.lower(), n)
+
+        cleaned = (query or "").strip()
+        if not cleaned:
+            popular = (
+                "Bat Dragon",
+                "Shadow Dragon",
+                "Frost Dragon",
+                "Giraffe",
+                "Owl",
+                "Parrot",
+                "Crow",
+                "Evil Unicorn",
+                "Unicorn",
+                "Turtle",
+                "Cow",
+                "Kangaroo",
+                "Arctic Reindeer",
+                "Strawberry Shortcake Bat Dragon",
+                "Chocolate Chip Bat Dragon",
+                "Fairy Bat Dragon",
+                "Balloon Unicorn",
+                "Peppermint Penguin",
+                "Ride A Pet Potion Forever",
+                "Fly A Pet Potion Forever",
+            )
+            out: list[str] = []
+            seen: set[str] = set()
+            for p in popular:
+                hit = lower_to_canon.get(p.lower())
+                if hit and hit.lower() not in seen:
+                    seen.add(hit.lower())
+                    out.append(hit)
+                    if len(out) >= max_out:
+                        return out
+            for n in names:
+                if n.lower() not in seen:
+                    seen.add(n.lower())
+                    out.append(n)
+                    if len(out) >= max_out:
+                        break
+            return out
+
+        q_lower = cleaned.lower()
+        q_slug = normalize_slug(cleaned)
+        q_compact = re.sub(r"[^a-z0-9]", "", q_lower)
+
+        tier_alias: list[str] = []
+        tier_exact: list[str] = []
+        tier_prefix: list[str] = []
+        tier_word: list[str] = []
+        tier_sub: list[str] = []
+
+        # Curated & learned alias matches surface immediately (e.g. "ssbd", "ride pot")
+        direct_alias = resolve_curated_alias(cleaned) or self.get_learned_alias(cleaned)
+        if direct_alias:
+            hit = lower_to_canon.get(direct_alias.lower())
+            if hit:
+                tier_alias.append(hit)
+        if q_slug:
+            for alias_k, alias_v in CURATED_ITEM_ALIASES.items():
+                if alias_k.startswith(q_slug) or q_slug in alias_k:
+                    hit = lower_to_canon.get(alias_v.lower())
+                    if hit:
+                        tier_alias.append(hit)
+
+        for n in names:
+            nl = n.lower()
+            if nl == q_lower:
+                tier_exact.append(n)
+            elif nl.startswith(q_lower):
+                tier_prefix.append(n)
+            elif any(tok.startswith(q_lower) for tok in re.split(r"[\s\-_]+", nl) if tok):
+                tier_word.append(n)
+            elif q_lower in nl or (q_compact and q_compact in re.sub(r"[^a-z0-9]", "", nl)):
+                tier_sub.append(n)
+
+        out_results: list[str] = []
+        seen_lower: set[str] = set()
+        for bucket in (tier_alias, tier_exact, tier_prefix, tier_word, tier_sub):
+            for cand in bucket:
+                cl = cand.lower()
+                if cl not in seen_lower:
+                    seen_lower.add(cl)
+                    out_results.append(cand)
+                    if len(out_results) >= max_out:
+                        return out_results
+        return out_results
+
+    def get_item_all_variations(
+        self,
+        item: str,
+        *,
+        search_hints: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Look up all cached variant×potion Shark values for an item (read-only, ignores TTL)."""
+        raw_query = (item or "").strip()
+        catalog_meta = self.get_catalog_meta()
+
+        frost_baseline: float | None = None
+        with self._lock, self._connect() as conn:
+            frost_row = conn.execute(
+                "SELECT shark_value FROM elvebredd_cache WHERE item_key = ?",
+                ("frost_dragon|Normal|FR",),
+            ).fetchone()
+            if frost_row is not None and frost_row["shark_value"] is not None:
+                val = float(frost_row["shark_value"])
+                if val > 0:
+                    frost_baseline = val
+
+        def _build_hit(rows: list[sqlite3.Row], matched_via: str) -> dict[str, Any]:
+            variations: dict[tuple[str, str], float] = {}
+            canonical_name = str(rows[0]["item"]).strip()
+            latest_dt: datetime | None = None
+            latest_iso: str | None = None
+            for r in rows:
+                var = audit_tools.canonicalize_variant(str(r["variant"] or "Normal"))
+                pot = audit_tools.canonicalize_potions(str(r["potions"] or "NP"))
+                variations[(var, pot)] = float(r["shark_value"])
+                eff_dt = self._effective_entry_updated_dt(str(r["updated_at"]), r["notes"])
+                if latest_dt is None or eff_dt > latest_dt:
+                    latest_dt = eff_dt
+                    latest_iso = audit_tools.utc_now_iso(eff_dt)
+            return {
+                "status": "HIT",
+                "query": raw_query,
+                "item": canonical_name,
+                "matched_via": matched_via,
+                "variations": variations,
+                "updated_at": latest_iso,
+                "frost_baseline": frost_baseline,
+                "catalog_meta": catalog_meta,
+                "suggestions": [],
+            }
+
+        def _fetch_exact_rows(probe: str) -> list[sqlite3.Row]:
+            with self._lock, self._connect() as conn:
+                return conn.execute(
+                    """
+                    SELECT item, variant, potions, shark_value, updated_at, notes
+                    FROM elvebredd_cache
+                    WHERE LOWER(item) = LOWER(?)
+                    """,
+                    (probe.strip(),),
+                ).fetchall()
+
+        def _fetch_compact_rows(probe: str) -> list[sqlite3.Row]:
+            compact = re.sub(r"[^a-z0-9]", "", probe.lower())
+            if not compact:
+                return []
+            with self._lock, self._connect() as conn:
+                return conn.execute(
+                    """
+                    SELECT item, variant, potions, shark_value, updated_at, notes
+                    FROM elvebredd_cache
+                    WHERE compact_name = ?
+                    """,
+                    (compact,),
+                ).fetchall()
+
+        if not raw_query:
+            return {
+                "status": "MISS",
+                "query": raw_query,
+                "item": None,
+                "matched_via": None,
+                "variations": {},
+                "updated_at": None,
+                "frost_baseline": frost_baseline,
+                "catalog_meta": catalog_meta,
+                "suggestions": [],
+            }
+
+        # 1. Exact item name match
+        exact_rows = _fetch_exact_rows(raw_query)
+        if exact_rows:
+            return _build_hit(exact_rows, "exact")
+
+        # 2. Curated or learned shorthand alias
+        alias_name = resolve_curated_alias(raw_query) or self.get_learned_alias(raw_query)
+        if alias_name:
+            alias_rows = _fetch_exact_rows(alias_name) or _fetch_compact_rows(alias_name)
+            if alias_rows:
+                return _build_hit(alias_rows, "alias")
+
+        # 3. Indexed compact match (punctuation/spacing-insensitive)
+        compact_rows = _fetch_compact_rows(raw_query)
+        if compact_rows:
+            return _build_hit(compact_rows, "compact")
+
+        # 4. Fuzzy matching & ranked suggestions across all cached item names
+        all_names = self.list_all_cached_item_names()
+        if not all_names:
+            return {
+                "status": "MISS",
+                "query": raw_query,
+                "item": None,
+                "matched_via": None,
+                "variations": {},
+                "updated_at": None,
+                "frost_baseline": frost_baseline,
+                "catalog_meta": catalog_meta,
+                "suggestions": [],
+            }
+
+        candidates = [{"alt": n, "data_type": ""} for n in all_names]
+        decision = evaluate_candidates(raw_query, candidates, search_hints=search_hints, top_k=8)
+        if decision.mode in {"exact", "high_fuzzy"} and decision.winner is not None:
+            fuzzy_rows = _fetch_exact_rows(decision.winner.name)
+            if fuzzy_rows:
+                return _build_hit(fuzzy_rows, "fuzzy")
+
+        suggestions: list[str] = []
+        seen_sugg: set[str] = set()
+        for c in decision.candidates:
+            if c.score >= 0.30 and c.name.lower() not in seen_sugg:
+                seen_sugg.add(c.name.lower())
+                suggestions.append(c.name)
+                if len(suggestions) >= 5:
+                    break
+        if len(suggestions) < 5:
+            for extra in self.search_cached_item_names(raw_query, limit=5):
+                if extra.lower() not in seen_sugg:
+                    seen_sugg.add(extra.lower())
+                    suggestions.append(extra)
+                    if len(suggestions) >= 5:
+                        break
+
+        return {
+            "status": "AMBIGUOUS" if suggestions else "MISS",
+            "query": raw_query,
+            "item": None,
+            "matched_via": None,
+            "variations": {},
+            "updated_at": None,
+            "frost_baseline": frost_baseline,
+            "catalog_meta": catalog_meta,
+            "suggestions": suggestions,
         }
 
     # --- Learned Item Aliases ---

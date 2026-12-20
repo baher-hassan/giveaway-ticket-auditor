@@ -26,6 +26,7 @@ from bot.embeds import (
     build_ephemeral_summary,
     build_flagged_thread_messages,
     build_summary_embed,
+    build_value_embed,
 )
 from bot.llm_auditor import DailyQuotaExceededError, GeminiAuditor
 from bot.pipeline import AuditPipeline, AuditRunResult
@@ -386,6 +387,64 @@ def build_failed_price_view(failed_items: list[dict[str, Any]]) -> discord.ui.Vi
         )
         added = True
     return view if added else None
+
+
+class _ValueSuggestionButton(discord.ui.Button["ValueSuggestionView"]):
+    """Button on an ephemeral `/value` Did-You-Mean prompt that posts the chosen item's public embed."""
+
+    def __init__(self, *, item_name: str, row: int = 0) -> None:
+        self.item_name = item_name
+        super().__init__(
+            label=item_name[:80],
+            style=discord.ButtonStyle.secondary,
+            row=row,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view = self.view
+        if view is None:
+            return
+        result = view.store.get_item_all_variations(self.item_name)
+        for child in view.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+        if result["status"] != "HIT":
+            await interaction.response.edit_message(
+                content=f"❓ **{self.item_name}** is no longer in the cache.",
+                view=view,
+            )
+            return
+        embed = build_value_embed(
+            result,
+            variant=view.variant,
+            potions=view.potions,
+        )
+        await interaction.response.edit_message(
+            content=f"✅ Showing **{result['item']}**",
+            view=view,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=False)
+
+
+class ValueSuggestionView(discord.ui.View):
+    """Ephemeral clickable suggestion buttons (max 5) shown when `/value` is ambiguous."""
+
+    def __init__(
+        self,
+        *,
+        store: AuditStore,
+        suggestions: list[str],
+        variant: str | None = None,
+        potions: str | None = None,
+    ) -> None:
+        super().__init__(timeout=120.0)
+        self.store = store
+        self.variant = variant
+        self.potions = potions
+        for name in suggestions[:5]:
+            cleaned = str(name).strip()
+            if cleaned:
+                self.add_item(_ValueSuggestionButton(item_name=cleaned, row=0))
 
 
 class TicketAuditorBot(discord.Client):
@@ -1627,6 +1686,78 @@ class TicketAuditorBot(discord.Client):
                 f"(synced to SQLite + `data/elvebredd-cache.json`).{resumed_note}",
                 ephemeral=True,
             )
+
+        @self.tree.command(
+            name="value",
+            description="Look up Elvebredd Shark & Frost values for any Adopt Me item.",
+        )
+        @app_commands.allowed_installs(guilds=True, users=True)
+        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+        @app_commands.describe(
+            item="Adopt Me pet or item name (e.g. 'Unicorn', 'Shadow Dragon', 'ssbd', 'ride pot')",
+            variant="Optional: highlight Normal, Neon (N), or Mega (M)",
+            potions="Optional: highlight No Potion (NP), Fly (F), Ride (R), or Fly Ride (FR)",
+        )
+        @app_commands.choices(
+            variant=[
+                app_commands.Choice(name="Normal", value="Normal"),
+                app_commands.Choice(name="Neon (N)", value="N"),
+                app_commands.Choice(name="Mega (M)", value="M"),
+            ],
+            potions=[
+                app_commands.Choice(name="No Potion (NP)", value="NP"),
+                app_commands.Choice(name="Fly (F)", value="F"),
+                app_commands.Choice(name="Ride (R)", value="R"),
+                app_commands.Choice(name="Fly Ride (FR)", value="FR"),
+            ],
+        )
+        async def slash_value(
+            interaction: discord.Interaction,
+            item: str,
+            variant: str | None = None,
+            potions: str | None = None,
+        ) -> None:
+            query = item.strip()
+            result = self.store.get_item_all_variations(query)
+            if result["status"] == "HIT":
+                embed = build_value_embed(result, variant=variant, potions=potions)
+                await interaction.response.send_message(embed=embed, ephemeral=False)
+                return
+
+            suggestions: list[str] = list(result.get("suggestions") or [])
+            if suggestions:
+                view = ValueSuggestionView(
+                    store=self.store,
+                    suggestions=suggestions,
+                    variant=variant,
+                    potions=potions,
+                )
+                await interaction.response.send_message(
+                    f"❓ Couldn't find an exact match for **{query}** — did you mean one of these?",
+                    view=view,
+                    ephemeral=True,
+                )
+                return
+
+            if not self.store.list_all_cached_item_names():
+                await interaction.response.send_message(
+                    "ℹ️ The Elvebredd catalog hasn't been synced yet. Click **Sync All** in the Firefox extension first.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.send_message(
+                f"❓ No cached Elvebredd item matched **{query}**.",
+                ephemeral=True,
+            )
+
+        @slash_value.autocomplete("item")
+        async def slash_value_autocomplete(
+            _interaction: discord.Interaction,
+            current: str,
+        ) -> list[app_commands.Choice[str]]:
+            matches = self.store.search_cached_item_names(current, limit=25)
+            return [app_commands.Choice(name=m[:100], value=m[:100]) for m in matches]
 
     async def _finalize_batch_report(
         self, futures: list[asyncio.Future[_QueuedJobOutcome]]

@@ -2818,6 +2818,195 @@ class TestHostingReadiness(unittest.TestCase):
             finally:
                 legacy_store.close()
 
+    def test_value_command_search_variations_embed_and_suggestions(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+
+        from bot.discord_bot import TicketAuditorBot, ValueSuggestionView
+        from bot.embeds import build_value_embed
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = AuditStore(
+                tmp_path / "auditor.db",
+                tmp_path / "audit-index.json",
+                tmp_path / "elvebredd-cache.json",
+            )
+            store.initialize()
+            try:
+                t0 = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+                items = [
+                    {
+                        "n": "Frost Dragon",
+                        "t": "pets",
+                        "fr": True,
+                        "v": {"r_np": 347, "r_r": 335, "r_f": 335, "r_fr": 335, "n_fr": 567, "m_np": 2751},
+                    },
+                    {
+                        "n": "Shadow Dragon",
+                        "t": "pets",
+                        "fr": True,
+                        "v": {"r_np": 868, "r_fr": 694, "n_fr": 1368, "m_fr": 3320},
+                    },
+                    {
+                        "n": "Bat Dragon",
+                        "t": "pets",
+                        "fr": True,
+                        "v": {"r_np": 1018, "r_fr": 950, "n_fr": 2473},
+                    },
+                    {
+                        "n": "Strawberry Shortcake Bat Dragon",
+                        "t": "pets",
+                        "fr": True,
+                        "v": {"r_np": 12, "r_fr": 14, "n_fr": 45, "m_fr": 160},
+                    },
+                    {
+                        "n": "Unicorn",
+                        "t": "pets",
+                        "fr": True,
+                        "v": {
+                            "r_np": 1.25,
+                            "r_r": 1.5,
+                            "r_f": 1.75,
+                            "r_fr": 2.0,
+                            "n_np": 6.0,
+                            "n_r": 6.5,
+                            "n_f": 6.75,
+                            "n_fr": 7.0,
+                            "m_np": 20.0,
+                            "m_r": 21.0,
+                            "m_f": 21.5,
+                            "m_fr": 22.0,
+                        },
+                    },
+                    {
+                        "n": "Evil Unicorn",
+                        "t": "pets",
+                        "fr": True,
+                        "v": {"r_np": 65, "r_fr": 60, "n_fr": 170},
+                    },
+                    {
+                        "n": "Princess Capuchin Monkey",
+                        "t": "pets",
+                        "fr": True,
+                        "v": {"r_np": 1.2, "n_r": 6.5},
+                    },
+                    {
+                        "n": "Ride A Pet Potion Forever",
+                        "t": "food",
+                        "fr": False,
+                        "v": {"r_np": 1.15},
+                    },
+                ]
+                store.bulk_upsert_catalog(
+                    items,
+                    version="729",
+                    catalog_key="v1.729.test",
+                    count=len(items),
+                    now=t0,
+                )
+
+                # 1. Autocomplete search: empty defaults, prefix > word ranking, alias surfacing
+                empty_sugg = store.search_cached_item_names("", limit=5)
+                self.assertEqual(len(empty_sugg), 5)
+                self.assertEqual(empty_sugg[0], "Bat Dragon")
+
+                uni_sugg = store.search_cached_item_names("unic", limit=10)
+                self.assertEqual(uni_sugg[0], "Unicorn")
+                self.assertIn("Evil Unicorn", uni_sugg)
+
+                ssbd_sugg = store.search_cached_item_names("ssbd", limit=5)
+                self.assertEqual(ssbd_sugg[0], "Strawberry Shortcake Bat Dragon")
+
+                # 2. All-variation lookups: exact, alias, compact, fuzzy, ambiguous, non-pet
+                uni_res = store.get_item_all_variations("Unicorn")
+                self.assertEqual(uni_res["status"], "HIT")
+                self.assertEqual(uni_res["matched_via"], "exact")
+                self.assertEqual(len(uni_res["variations"]), 12)
+                self.assertEqual(uni_res["frost_baseline"], 335.0)
+
+                alias_res = store.get_item_all_variations("uni")
+                self.assertEqual(alias_res["status"], "HIT")
+                self.assertEqual(alias_res["item"], "Unicorn")
+                self.assertEqual(alias_res["matched_via"], "alias")
+
+                compact_res = store.get_item_all_variations("FrostDragon")
+                self.assertEqual(compact_res["status"], "HIT")
+                self.assertEqual(compact_res["item"], "Frost Dragon")
+
+                fuzzy_res = store.get_item_all_variations("Princess Cappuccino Monkey")
+                self.assertEqual(fuzzy_res["status"], "HIT")
+                self.assertEqual(fuzzy_res["item"], "Princess Capuchin Monkey")
+                self.assertEqual(fuzzy_res["matched_via"], "fuzzy")
+
+                ambig_res = store.get_item_all_variations("Dragon")
+                self.assertEqual(ambig_res["status"], "AMBIGUOUS")
+                self.assertGreaterEqual(len(ambig_res["suggestions"]), 2)
+                self.assertLessEqual(len(ambig_res["suggestions"]), 5)
+
+                pot_res = store.get_item_all_variations("ride pot")
+                self.assertEqual(pot_res["status"], "HIT")
+                self.assertEqual(pot_res["item"], "Ride A Pet Potion Forever")
+                self.assertEqual(pot_res["variations"], {("Normal", "NP"): 1.15})
+
+                # 3. Embed formatting: multi-variation pet, highlighted filter, single-value non-pet
+                uni_embed = build_value_embed(uni_res, variant="N", potions="R")
+                self.assertEqual(uni_embed.title, "Unicorn")
+                self.assertIn("Neon Ride (N R)", uni_embed.description or "")
+                self.assertIn("6.5", uni_embed.description or "")
+                self.assertEqual([f.name for f in uni_embed.fields], ["Normal", "Neon", "Mega"])
+                self.assertIn("Elvebredd v729", uni_embed.footer.text or "")
+                self.assertIn("Frost = 335 Shark", uni_embed.footer.text or "")
+
+                pot_embed = build_value_embed(pot_res)
+                self.assertEqual(len(pot_embed.fields), 1)
+                self.assertEqual(pot_embed.fields[0].name, "Value")
+                self.assertIn("1.15", pot_embed.fields[0].value or "")
+                self.assertIn("Frost", pot_embed.fields[0].value or "")
+
+                # 4. Command registered & Suggestion button posts public embed
+                async def _test_discord_ui() -> None:
+                    cfg = _make_test_config(tmp_path)
+                    bot = TicketAuditorBot(cfg)
+                    bot.store = store
+                    val_cmd = bot.tree.get_command("value")
+                    self.assertIsNotNone(val_cmd)
+
+                    # Invoke `/value Unicorn` as a non-allowed user -> allowed & public!
+                    fake_inter = SimpleNamespace(
+                        user=SimpleNamespace(id=12345),
+                        response=SimpleNamespace(send_message=AsyncMock()),
+                    )
+                    await val_cmd.callback(fake_inter, "Unicorn", None, None)  # type: ignore[union-attr]
+                    fake_inter.response.send_message.assert_awaited_once()
+                    kwargs = fake_inter.response.send_message.call_args.kwargs
+                    self.assertFalse(kwargs["ephemeral"])
+                    self.assertEqual(kwargs["embed"].title, "Unicorn")
+
+                    # Click suggestion button on ValueSuggestionView
+                    view = ValueSuggestionView(
+                        store=store,
+                        suggestions=["Shadow Dragon", "Frost Dragon"],
+                        variant="Normal",
+                        potions="FR",
+                    )
+                    self.assertEqual(len(view.children), 2)
+                    btn = view.children[0]
+                    btn_inter = SimpleNamespace(
+                        response=SimpleNamespace(edit_message=AsyncMock()),
+                        followup=SimpleNamespace(send=AsyncMock()),
+                    )
+                    await btn.callback(btn_inter)  # type: ignore[union-attr]
+                    btn_inter.response.edit_message.assert_awaited_once()
+                    btn_inter.followup.send.assert_awaited_once()
+                    self.assertFalse(btn_inter.followup.send.call_args.kwargs["ephemeral"])
+                    self.assertEqual(btn_inter.followup.send.call_args.kwargs["embed"].title, "Shadow Dragon")
+                    self.assertTrue(all(c.disabled for c in view.children))  # type: ignore[attr-defined]
+
+                asyncio.run(_test_discord_ui())
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
