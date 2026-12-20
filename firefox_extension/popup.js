@@ -12,6 +12,7 @@ const els = {
   saveBtn: document.getElementById("saveBtn"),
   pauseBtn: document.getElementById("pauseBtn"),
   openCalcBtn: document.getElementById("openCalcBtn"),
+  syncCatalogBtn: document.getElementById("syncCatalogBtn"),
   selfTestBtn: document.getElementById("selfTestBtn"),
   checkNowBtn: document.getElementById("checkNowBtn"),
   clearLogBtn: document.getElementById("clearLogBtn"),
@@ -67,7 +68,10 @@ function renderLog(entries = []) {
       : `${nameSpan.textContent}${matchedSuffix}`;
 
     const valSpan = document.createElement("span");
-    if (item.status === "ok") {
+    if (item.isCatalogSync && item.status === "ok") {
+      valSpan.className = "log-val";
+      valSpan.textContent = `${Number(item.entries_upserted || 0).toLocaleString()} vals`;
+    } else if (item.status === "ok") {
       valSpan.className = "log-val";
       valSpan.textContent = `${item.shark_value} Shark`;
       if (matchedSuffix) valSpan.title = `Matched:${matchedSuffix}`;
@@ -173,6 +177,28 @@ els.pauseBtn.addEventListener("click", async () => {
 
 els.openCalcBtn.addEventListener("click", () => {
   browser.runtime.sendMessage({ type: "OPEN_CALCULATOR" });
+});
+
+els.syncCatalogBtn.addEventListener("click", async () => {
+  els.syncCatalogBtn.disabled = true;
+  setFeedback("Reading full Elvebredd catalog from IndexedDB...");
+  try {
+    const resp = await browser.runtime.sendMessage({ type: "SYNC_CATALOG" });
+    const stored = await browser.storage.local.get(["recentLog", "runtimeState"]);
+    renderLog(Array.isArray(stored.recentLog) ? stored.recentLog : []);
+    if (resp && resp.ok) {
+      const ver = resp.version ? `v${resp.version}` : "latest";
+      const items = Number(resp.items_received || 0).toLocaleString();
+      const vals = Number(resp.entries_upserted || 0).toLocaleString();
+      setFeedback(`Synced ${ver}: ${items} items (${vals} values)!`, "ok");
+    } else {
+      setFeedback((resp && resp.error) || "Catalog sync failed.", "err");
+    }
+  } catch (err) {
+    setFeedback(err instanceof Error ? err.message : String(err), "err");
+  } finally {
+    els.syncCatalogBtn.disabled = false;
+  }
 });
 
 els.checkNowBtn.addEventListener("click", async () => {

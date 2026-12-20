@@ -323,6 +323,12 @@ class AuditPipeline:
         self._record_lock = asyncio.Lock()
         # In-memory staged extractions for `price_pending` tickets so resuming skips repeat Playwright + Gemini calls
         self._staged_extractions: dict[str, tuple[ParsedTranscript, LLMCallResult]] = {}
+        self._item_key_to_channel: dict[str, str] = {}
+
+    def _prune_item_keys_for_channel(self, channel_id: str) -> None:
+        stale = [k for k, cid in self._item_key_to_channel.items() if cid == channel_id]
+        for k in stale:
+            self._item_key_to_channel.pop(k, None)
 
     def _stage_extraction(
         self, channel_id: str, parsed: ParsedTranscript, llm_res: LLMCallResult
@@ -330,7 +336,60 @@ class AuditPipeline:
         if len(self._staged_extractions) >= 50 and channel_id not in self._staged_extractions:
             oldest_key = next(iter(self._staged_extractions))
             self._staged_extractions.pop(oldest_key, None)
+            self._prune_item_keys_for_channel(oldest_key)
         self._staged_extractions[channel_id] = (parsed, llm_res)
+
+    def register_item_keys_for_channel(
+        self, channel_id: str, adopt_items: list[dict[str, Any]]
+    ) -> None:
+        """Map raw and canonical item keys back to their source ticket channel_id for proof-image lookup."""
+        for raw in adopt_items:
+            name = str(raw.get("name") or raw.get("item") or "").strip()
+            if not name:
+                continue
+            norm_var = audit_tools.canonicalize_variant(str(raw.get("variant") or "Normal"))
+            norm_pot = audit_tools.canonicalize_potions(str(raw.get("potions") or "NP"))
+            for candidate_name in (name, canonical_search_name(name, store=self.store)):
+                if not candidate_name:
+                    continue
+                key = audit_tools.normalize_item_key(candidate_name, norm_var, norm_pot)
+                self._item_key_to_channel[key] = channel_id
+
+    def get_staged_proof_images(
+        self,
+        item_key: str,
+        *,
+        channel_id: str | None = None,
+        max_images: int = 3,
+    ) -> list[Any]:
+        """Return up to `max_images` verified resized proof images for Layer-2 Gemini disambiguation."""
+        cid = (channel_id or "").strip() or self._item_key_to_channel.get(item_key)
+        if not cid:
+            return []
+        staged = self._staged_extractions.get(cid)
+        if staged is None:
+            return []
+        parsed, llm_res = staged
+        verified = [
+            img
+            for img in getattr(parsed, "processed_images", []) or []
+            if getattr(img, "status", None) == "VERIFIED" and getattr(img, "image_bytes", None)
+        ]
+        if not verified:
+            return []
+
+        preferred_refs = {
+            ic.message_ref.strip().lower()
+            for ic in (getattr(llm_res.extraction, "image_checks", []) or [])
+            if getattr(ic, "proof_type", "") in {"INVENTORY", "TRADE_HOLD"}
+        }
+        primary = [
+            img for img in verified if str(getattr(img, "message_ref", "")).strip().lower() in preferred_refs
+        ]
+        secondary = [
+            img for img in verified if str(getattr(img, "message_ref", "")).strip().lower() not in preferred_refs
+        ]
+        return (primary + secondary)[: max(1, int(max_images))]
 
     async def run_ticket(
         self,
@@ -382,21 +441,25 @@ class AuditPipeline:
                         "potions": item.potions,
                         "search_hints": list(item.search_hints or []),
                         "context_snippet": ctx_snippet,
+                        "source_channel_id": channel_id,
                     }
                     for wp in extraction.per_winner_payouts
                     for item in wp.items
                     if item.name.strip()
                 ]
+                # Stage BEFORE resolve_items() so live Layer-2 disambiguation can inspect proof images
+                self._stage_extraction(channel_id, parsed, llm_res)
+                self.register_item_keys_for_channel(channel_id, adopt_items)
                 try:
                     resolved_cache = await self.elvebredd.resolve_items(
                         adopt_items, include_frost_baseline=True
                     )
                 except ElvebreddPricePendingError:
-                    self._stage_extraction(channel_id, parsed, llm_res)
                     raise
 
             # Prices resolved; clear any in-memory staging for this ticket
             self._staged_extractions.pop(channel_id, None)
+            self._prune_item_keys_for_channel(channel_id)
 
             # 5. Assemble deterministic audit record via scripts/audit_tools.py (locked + off event loop)
             compact_payload = _build_compact_payload(

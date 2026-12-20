@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -11,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from bot.item_matcher import normalize_slug
+from bot.item_matcher import evaluate_candidates, normalize_slug
 from scripts import audit_tools
 
 _SCHEMA_SQL = """
@@ -54,12 +55,16 @@ CREATE INDEX IF NOT EXISTS idx_audit_queue_status_id
 CREATE TABLE IF NOT EXISTS elvebredd_cache (
     item_key TEXT PRIMARY KEY,
     item TEXT NOT NULL,
+    compact_name TEXT,
     variant TEXT NOT NULL,
     potions TEXT NOT NULL,
     shark_value REAL NOT NULL,
     updated_at TEXT NOT NULL,
     notes TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_elvebredd_cache_compact
+    ON elvebredd_cache (compact_name, variant, potions);
 
 CREATE TABLE IF NOT EXISTS elvebredd_value_updates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -102,6 +107,7 @@ CREATE TABLE IF NOT EXISTS price_requests (
     resolved_name TEXT,
     candidates_json TEXT,
     disambiguation_attempted INTEGER NOT NULL DEFAULT 0,
+    source_channel_id TEXT,
     requested_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -125,6 +131,7 @@ _PRICE_REQUEST_EXTRA_COLS: tuple[tuple[str, str], ...] = (
     ("resolved_name", "TEXT"),
     ("candidates_json", "TEXT"),
     ("disambiguation_attempted", "INTEGER NOT NULL DEFAULT 0"),
+    ("source_channel_id", "TEXT"),
 )
 
 
@@ -183,6 +190,8 @@ class AuditStore:
         self._persistent_connection = bool(persistent_connection)
         self._conn: sqlite3.Connection | None = None
         self._lock = threading.RLock()
+        self._catalog_names_cache: dict[tuple[str, str], list[dict[str, str]]] | None = None
+        self._catalog_meta_cache: dict[str, Any] | None = None
 
     def _open_configured_connection(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -237,6 +246,32 @@ class AuditStore:
             for col_name, col_def in _PRICE_REQUEST_EXTRA_COLS:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE price_requests ADD COLUMN {col_name} {col_def}")
+
+            cache_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(elvebredd_cache)").fetchall()
+            }
+            if "compact_name" not in cache_cols:
+                conn.execute("ALTER TABLE elvebredd_cache ADD COLUMN compact_name TEXT")
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_elvebredd_cache_compact
+                    ON elvebredd_cache (compact_name, variant, potions)
+                """
+            )
+            missing_compact = conn.execute(
+                "SELECT item_key, item FROM elvebredd_cache WHERE compact_name IS NULL OR compact_name = ''"
+            ).fetchall()
+            if missing_compact:
+                conn.executemany(
+                    "UPDATE elvebredd_cache SET compact_name = ? WHERE item_key = ?",
+                    [
+                        (re.sub(r"[^a-z0-9]", "", str(r["item"]).lower()), str(r["item_key"]))
+                        for r in missing_compact
+                    ],
+                )
+            self._catalog_names_cache = None
+            self._catalog_meta_cache = None
         self.sync_from_stage1_files()
 
     def sync_from_stage1_files(self) -> dict[str, int]:
@@ -289,13 +324,16 @@ class AuditStore:
                 ).fetchone()
                 if existing and str(existing["updated_at"]) >= updated_at:
                     continue
+                item_str = str(entry.get("item") or "")
+                compact_str = re.sub(r"[^a-z0-9]", "", item_str.lower())
                 conn.execute(
                     """
                     INSERT INTO elvebredd_cache (
-                        item_key, item, variant, potions, shark_value, updated_at, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        item_key, item, compact_name, variant, potions, shark_value, updated_at, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(item_key) DO UPDATE SET
                         item = excluded.item,
+                        compact_name = excluded.compact_name,
                         variant = excluded.variant,
                         potions = excluded.potions,
                         shark_value = excluded.shark_value,
@@ -304,7 +342,8 @@ class AuditStore:
                     """,
                     (
                         item_key,
-                        str(entry.get("item") or ""),
+                        item_str,
+                        compact_str,
                         str(entry.get("variant") or "Normal"),
                         str(entry.get("potions") or "NP"),
                         float(shark_val),
@@ -314,6 +353,9 @@ class AuditStore:
                 )
                 imported_cache += 1
 
+        if imported_cache > 0:
+            with self._lock:
+                self._catalog_names_cache = None
         return {"imported_audits": imported_audits, "imported_cache": imported_cache}
 
     # --- Audits ---
@@ -592,11 +634,13 @@ class AuditStore:
                 hit = False
                 with self._lock, self._connect() as conn:
                     row = conn.execute(
-                        "SELECT item, variant, potions, shark_value, updated_at FROM elvebredd_cache WHERE item_key = ?",
+                        "SELECT item, variant, potions, shark_value, updated_at, notes FROM elvebredd_cache WHERE item_key = ?",
                         (key,),
                     ).fetchone()
                 if row is not None:
-                    updated_dt = audit_tools.parse_iso_dt(str(row["updated_at"]))
+                    updated_dt = self._effective_entry_updated_dt(
+                        str(row["updated_at"]), row["notes"]
+                    )
                     eff_ttl = (
                         effective_cache_ttl_hours(
                             str(row["item"]),
@@ -646,6 +690,97 @@ class AuditStore:
 
         return requeued
 
+    def requeue_expired_price_pending_dependencies(
+        self,
+        *,
+        ttl_hours: int = 24,
+        stable_ttl_hours: int | None = None,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Auto-requeue any missing/expired keys (e.g. Frost Dragon FR) needed by paused `price_pending` jobs."""
+        ref_now = _utc_now(now)
+        pending_jobs = self.get_price_pending_jobs()
+        if not pending_jobs:
+            return []
+
+        frost_key = "frost_dragon|Normal|FR"
+        frost_lookup = self.get_cached_item(
+            "Frost Dragon", "Normal", "FR", ttl_hours=ttl_hours, now=ref_now
+        )
+        frost_shark_value = (
+            float(frost_lookup["entry"]["shark_value"])
+            if frost_lookup["status"] == "HIT" and frost_lookup["entry"] is not None
+            else None
+        )
+
+        candidate_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for job in pending_jobs:
+            for k in job.get("missing_keys") or []:
+                if k and k not in seen_keys:
+                    seen_keys.add(k)
+                    candidate_keys.append(k)
+        if candidate_keys and frost_lookup["status"] == "EXPIRED" and frost_key not in seen_keys:
+            seen_keys.add(frost_key)
+            candidate_keys.append(frost_key)
+
+        to_enqueue: list[dict[str, Any]] = []
+        for key in candidate_keys:
+            existing_pr = self.get_price_request(key)
+            if existing_pr and str(existing_pr["status"]) in {"pending", "claimed", "failed"}:
+                continue
+
+            item_name = ""
+            variant = "Normal"
+            potions = "NP"
+            if existing_pr:
+                item_name = str(existing_pr["item"]).strip()
+                variant = str(existing_pr["variant"]).strip()
+                potions = str(existing_pr["potions"]).strip()
+            else:
+                with self._lock, self._connect() as conn:
+                    crow = conn.execute(
+                        "SELECT item, variant, potions FROM elvebredd_cache WHERE item_key = ?",
+                        (key,),
+                    ).fetchone()
+                if crow:
+                    item_name = str(crow["item"]).strip()
+                    variant = str(crow["variant"]).strip()
+                    potions = str(crow["potions"]).strip()
+                else:
+                    parts = key.split("|")
+                    if len(parts) == 3:
+                        item_name = parts[0].replace("_", " ").strip().title()
+                        variant = parts[1]
+                        potions = parts[2]
+                    else:
+                        continue
+
+            if not item_name:
+                continue
+
+            lookup = self.get_cached_item(
+                item_name,
+                variant,
+                potions,
+                ttl_hours=ttl_hours,
+                stable_ttl_hours=stable_ttl_hours,
+                frost_shark_value=frost_shark_value,
+                now=ref_now,
+            )
+            if lookup["status"] == "HIT":
+                continue
+
+            to_enqueue.append(
+                {
+                    "item": item_name,
+                    "variant": variant,
+                    "potions": potions,
+                }
+            )
+
+        return self.enqueue_price_requests(to_enqueue, now=ref_now) if to_enqueue else []
+
     def recover_interrupted_jobs(self) -> int:
         now_iso = audit_tools.utc_now_iso()
         with self._lock, self._connect() as conn:
@@ -667,6 +802,27 @@ class AuditStore:
             return {str(r["status"]): int(r["cnt"]) for r in rows}
 
     # --- Elvebredd Cache ---
+
+    def _effective_entry_updated_dt(
+        self,
+        row_updated_at: str,
+        row_notes: str | None,
+    ) -> datetime:
+        """Return freshness timestamp, honoring lightweight catalog version verifications."""
+        updated_dt = audit_tools.parse_iso_dt(row_updated_at)
+        if not row_notes:
+            return updated_dt
+        meta = self.get_catalog_meta()
+        ver = meta.get("version")
+        verified_at = meta.get("verified_at")
+        if ver and verified_at and str(row_notes).startswith(f"Elvebredd catalog v{ver}"):
+            try:
+                verified_dt = audit_tools.parse_iso_dt(str(verified_at))
+                if verified_dt > updated_dt:
+                    return verified_dt
+            except Exception:
+                pass
+        return updated_dt
 
     def get_cached_item(
         self,
@@ -690,23 +846,26 @@ class AuditStore:
                 (key,),
             ).fetchone()
             if not row:
-                # Fallback: space/punctuation-insensitive match on item name with same variant & potions
+                # O(log N) indexed space/punctuation-insensitive lookup
                 compact_target = re.sub(r"[^a-z0-9]", "", item.lower())
                 if compact_target:
-                    candidates = conn.execute(
-                        "SELECT * FROM elvebredd_cache WHERE variant = ? AND potions = ?",
-                        (norm_var, norm_pot),
-                    ).fetchall()
-                    for cand in candidates:
-                        if re.sub(r"[^a-z0-9]", "", str(cand["item"]).lower()) == compact_target:
-                            row = cand
-                            key = str(cand["item_key"])
-                            break
+                    cand = conn.execute(
+                        """
+                        SELECT * FROM elvebredd_cache
+                        WHERE compact_name = ? AND variant = ? AND potions = ?
+                        ORDER BY updated_at DESC
+                        LIMIT 1
+                        """,
+                        (compact_target, norm_var, norm_pot),
+                    ).fetchone()
+                    if cand is not None:
+                        row = cand
+                        key = str(cand["item_key"])
 
         if not row:
             return {"status": "MISS", "key": key, "entry": None}
 
-        updated_dt = audit_tools.parse_iso_dt(str(row["updated_at"]))
+        updated_dt = self._effective_entry_updated_dt(str(row["updated_at"]), row["notes"])
         age = ref_now - updated_dt
         shark_val = float(row["shark_value"])
         eff_ttl = (
@@ -762,6 +921,7 @@ class AuditStore:
             with self._connect() as conn:
                 for raw in items:
                     item_name = str(raw["item"]).strip()
+                    compact_name = re.sub(r"[^a-z0-9]", "", item_name.lower())
                     norm_var = audit_tools.canonicalize_variant(raw.get("variant", "Normal"))
                     norm_pot = audit_tools.canonicalize_potions(raw.get("potions", "NP"))
                     key = audit_tools.normalize_item_key(item_name, norm_var, norm_pot)
@@ -770,17 +930,18 @@ class AuditStore:
                     conn.execute(
                         """
                         INSERT INTO elvebredd_cache (
-                            item_key, item, variant, potions, shark_value, updated_at, notes
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            item_key, item, compact_name, variant, potions, shark_value, updated_at, notes
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(item_key) DO UPDATE SET
                             item = excluded.item,
+                            compact_name = excluded.compact_name,
                             variant = excluded.variant,
                             potions = excluded.potions,
                             shark_value = excluded.shark_value,
                             updated_at = excluded.updated_at,
                             notes = excluded.notes
                         """,
-                        (key, item_name, norm_var, norm_pot, shark_val, now_iso, notes),
+                        (key, item_name, compact_name, norm_var, norm_pot, shark_val, now_iso, notes),
                     )
                     conn.execute(
                         """
@@ -790,12 +951,339 @@ class AuditStore:
                         """,
                         (now_iso, key),
                     )
+            self._catalog_names_cache = None
 
             audit_tools.cache_set_batch(
                 self.elvebredd_cache_path,
                 items,
                 now=now_dt,
             )
+
+    def get_catalog_meta(self) -> dict[str, Any]:
+        """Return cached metadata about the last bulk-synced Elvebredd catalog."""
+        with self._lock:
+            if self._catalog_meta_cache is not None:
+                return dict(self._catalog_meta_cache)
+            raw_count = self.get_meta("elvebredd_catalog_count")
+            raw_entries = self.get_meta("elvebredd_catalog_entries")
+            meta = {
+                "version": self.get_meta("elvebredd_catalog_version"),
+                "catalog_key": self.get_meta("elvebredd_catalog_key"),
+                "count": int(raw_count) if raw_count and raw_count.isdigit() else None,
+                "entries": int(raw_entries) if raw_entries and raw_entries.isdigit() else None,
+                "synced_at": self.get_meta("elvebredd_catalog_synced_at"),
+                "verified_at": self.get_meta("elvebredd_catalog_verified_at"),
+            }
+            self._catalog_meta_cache = meta
+            return dict(meta)
+
+    def touch_catalog_verified(
+        self,
+        version: str | int,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """Mark the active synced catalog version as still live (1 tiny meta write, 0 table churn)."""
+        ver_str = str(version).strip()
+        if not ver_str:
+            return False
+        meta = self.get_catalog_meta()
+        if not meta.get("version") or str(meta["version"]) != ver_str:
+            return False
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        self.set_meta("elvebredd_catalog_verified_at", now_iso, now=now)
+        with self._lock:
+            if self._catalog_meta_cache is not None:
+                self._catalog_meta_cache["verified_at"] = now_iso
+        return True
+
+    def lookup_cached_item_fuzzy(
+        self,
+        item: str,
+        variant: str = "Normal",
+        potions: str = "NP",
+        *,
+        search_hints: list[str] | None = None,
+        ttl_hours: int = 24,
+        stable_ttl_hours: int | None = None,
+        frost_shark_value: float | None = None,
+        min_catalog_items: int = 500,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Resolve slight typos locally against a full synced catalog without waking Firefox."""
+        norm_var = audit_tools.canonicalize_variant(variant)
+        norm_pot = audit_tools.canonicalize_potions(potions)
+        meta = self.get_catalog_meta()
+        if (meta.get("count") or 0) < int(min_catalog_items):
+            return {"status": "MISS", "entry": None}
+
+        with self._lock:
+            if self._catalog_names_cache is None:
+                self._catalog_names_cache = {}
+            candidates = self._catalog_names_cache.get((norm_var, norm_pot))
+            if candidates is None:
+                with self._connect() as conn:
+                    rows = conn.execute(
+                        "SELECT DISTINCT item FROM elvebredd_cache WHERE variant = ? AND potions = ?",
+                        (norm_var, norm_pot),
+                    ).fetchall()
+                candidates = [{"alt": str(r["item"]), "data_type": ""} for r in rows if r["item"]]
+                self._catalog_names_cache[(norm_var, norm_pot)] = candidates
+
+        if len(candidates) < int(min_catalog_items):
+            return {"status": "MISS", "entry": None}
+
+        decision = evaluate_candidates(item, candidates, search_hints=search_hints)
+        if decision.mode not in {"exact", "high_fuzzy"} or decision.winner is None:
+            return {"status": "MISS", "entry": None}
+
+        hit = self.get_cached_item(
+            decision.winner.name,
+            norm_var,
+            norm_pot,
+            ttl_hours=ttl_hours,
+            stable_ttl_hours=stable_ttl_hours,
+            frost_shark_value=frost_shark_value,
+            now=now,
+        )
+        if hit["status"] != "HIT" or hit["entry"] is None:
+            return {"status": "MISS", "entry": None}
+        return {
+            **hit,
+            "matched_name": decision.winner.name,
+            "match_mode": decision.mode,
+            "match_score": decision.winner.score,
+        }
+
+    def bulk_upsert_catalog(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        version: str | int | None = None,
+        catalog_key: str | None = None,
+        count: int | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Atomically upsert an entire Elvebredd IndexedDB catalog into SQLite `elvebredd_cache`."""
+        now_dt = _utc_now(now)
+        now_iso = audit_tools.utc_now_iso(now_dt)
+        ver_str = str(version).strip()[:40] if version is not None and str(version).strip() else None
+        key_str = str(catalog_key).strip()[:80] if catalog_key and str(catalog_key).strip() else None
+        note_text = f"Elvebredd catalog v{ver_str}" if ver_str else "Elvebredd catalog sync"
+
+        slot_specs: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+            ("Normal", "NP", ("rvalue - nopotion", "r_np", "rvalue", "value")),
+            ("Normal", "R", ("rvalue - ride", "r_r")),
+            ("Normal", "F", ("rvalue - fly", "r_f")),
+            ("Normal", "FR", ("rvalue - fly&ride", "r_fr")),
+            ("N", "NP", ("nvalue - nopotion", "n_np")),
+            ("N", "R", ("nvalue - ride", "n_r")),
+            ("N", "F", ("nvalue - fly", "n_f")),
+            ("N", "FR", ("nvalue - fly&ride", "n_fr")),
+            ("M", "NP", ("mvalue - nopotion", "m_np")),
+            ("M", "R", ("mvalue - ride", "m_r")),
+            ("M", "F", ("mvalue - fly", "m_f")),
+            ("M", "FR", ("mvalue - fly&ride", "m_fr")),
+        )
+
+        def _as_valid_number(raw_val: Any) -> float | None:
+            if isinstance(raw_val, bool) or raw_val is None:
+                return None
+            if not isinstance(raw_val, (int, float, str)):
+                return None
+            if isinstance(raw_val, str) and not raw_val.strip():
+                return None
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(val) or val < 0 or val > 1_000_000:
+                return None
+            return val
+
+        rows_to_upsert: list[tuple[str, str, str, str, str, float, str, str]] = []
+        seen_keys: dict[str, tuple[str, str, str, str, float]] = {}
+        compact_index: dict[tuple[str, str, str], tuple[str, str, str, str, float]] = {}
+        items_received = 0
+
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            item_name = str(raw.get("name") or raw.get("n") or "").strip()
+            if not item_name:
+                continue
+            items_received += 1
+
+            vals_map = raw.get("v") if isinstance(raw.get("v"), dict) else raw
+            compact_name = re.sub(r"[^a-z0-9]", "", item_name.lower())
+
+            for norm_var, norm_pot, field_names in slot_specs:
+                chosen: float | None = None
+                for fname in field_names:
+                    val = _as_valid_number(vals_map.get(fname))
+                    if val is None and vals_map is not raw:
+                        val = _as_valid_number(raw.get(fname))
+                    if val is not None:
+                        chosen = val
+                        break
+                if chosen is None:
+                    continue
+                if not (norm_var == "Normal" and norm_pot == "NP") and chosen <= 0:
+                    continue
+
+                item_key = audit_tools.normalize_item_key(item_name, norm_var, norm_pot)
+                seen_keys[item_key] = (item_name, compact_name, norm_var, norm_pot, chosen)
+                if compact_name:
+                    compact_index[(compact_name, norm_var, norm_pot)] = (
+                        item_key,
+                        item_name,
+                        norm_var,
+                        norm_pot,
+                        chosen,
+                    )
+
+        for item_key, (item_name, compact_name, norm_var, norm_pot, chosen) in seen_keys.items():
+            rows_to_upsert.append(
+                (item_key, item_name, compact_name, norm_var, norm_pot, chosen, now_iso, note_text)
+            )
+
+        resolved_items: list[dict[str, Any]] = []
+        with self._lock, self._connect() as conn:
+            if rows_to_upsert:
+                conn.executemany(
+                    """
+                    INSERT INTO elvebredd_cache (
+                        item_key, item, compact_name, variant, potions, shark_value, updated_at, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(item_key) DO UPDATE SET
+                        item = excluded.item,
+                        compact_name = excluded.compact_name,
+                        variant = excluded.variant,
+                        potions = excluded.potions,
+                        shark_value = excluded.shark_value,
+                        updated_at = excluded.updated_at,
+                        notes = excluded.notes
+                    """,
+                    rows_to_upsert,
+                )
+
+            # Auto-resolve any pending/claimed price_requests now covered by the catalog
+            open_reqs = conn.execute(
+                """
+                SELECT item_key, item, variant, potions, resolved_name
+                FROM price_requests
+                WHERE status IN ('pending', 'claimed')
+                """
+            ).fetchall()
+            alias_rows: list[tuple[str, str, str, str, str, float, str, str]] = []
+            for req in open_reqs:
+                rk = str(req["item_key"])
+                rv = audit_tools.canonicalize_variant(str(req["variant"] or "Normal"))
+                rp = audit_tools.canonicalize_potions(str(req["potions"] or "NP"))
+                hit_tuple = seen_keys.get(rk)
+                matched_name: str | None = None
+                if hit_tuple is None:
+                    for probe in (req["resolved_name"], req["item"]):
+                        probe_str = str(probe or "").strip()
+                        if not probe_str:
+                            continue
+                        pk = audit_tools.normalize_item_key(probe_str, rv, rp)
+                        if pk in seen_keys:
+                            hit_tuple = seen_keys[pk]
+                            matched_name = hit_tuple[0]
+                            break
+                        comp = re.sub(r"[^a-z0-9]", "", probe_str.lower())
+                        comp_hit = compact_index.get((comp, rv, rp))
+                        if comp_hit is not None:
+                            hit_tuple = (comp_hit[1], comp, comp_hit[2], comp_hit[3], comp_hit[4])
+                            matched_name = comp_hit[1]
+                            break
+                if hit_tuple is not None:
+                    h_name, _, h_var, h_pot, h_val = hit_tuple
+                    if rk not in seen_keys:
+                        req_item_str = str(req["item"])
+                        alias_rows.append(
+                            (
+                                rk,
+                                req_item_str,
+                                re.sub(r"[^a-z0-9]", "", req_item_str.lower()),
+                                rv,
+                                rp,
+                                h_val,
+                                now_iso,
+                                f"{note_text} (matched: {h_name})",
+                            )
+                        )
+                    conn.execute(
+                        """
+                        UPDATE price_requests
+                        SET status = 'resolved', last_error = NULL, updated_at = ?
+                        WHERE item_key = ?
+                        """,
+                        (now_iso, rk),
+                    )
+                    resolved_items.append(
+                        {
+                            "item_key": rk,
+                            "item": str(req["item"]),
+                            "matched_name": matched_name or h_name,
+                            "variant": h_var,
+                            "potions": h_pot,
+                            "shark_value": h_val,
+                        }
+                    )
+            if alias_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO elvebredd_cache (
+                        item_key, item, compact_name, variant, potions, shark_value, updated_at, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(item_key) DO UPDATE SET
+                        item = excluded.item,
+                        compact_name = excluded.compact_name,
+                        variant = excluded.variant,
+                        potions = excluded.potions,
+                        shark_value = excluded.shark_value,
+                        updated_at = excluded.updated_at,
+                        notes = excluded.notes
+                    """,
+                    alias_rows,
+                )
+
+            total_items = int(count) if isinstance(count, int) and count >= 0 else items_received
+            meta_pairs = [
+                ("elvebredd_catalog_count", str(total_items)),
+                ("elvebredd_catalog_entries", str(len(rows_to_upsert))),
+                ("elvebredd_catalog_synced_at", now_iso),
+                ("elvebredd_catalog_verified_at", now_iso),
+            ]
+            if ver_str:
+                meta_pairs.append(("elvebredd_catalog_version", ver_str))
+            if key_str:
+                meta_pairs.append(("elvebredd_catalog_key", key_str))
+            for mk, mv in meta_pairs:
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (mk, mv, now_iso),
+                )
+            self._catalog_names_cache = None
+            self._catalog_meta_cache = None
+
+        return {
+            "version": ver_str,
+            "catalog_key": key_str,
+            "items_received": items_received,
+            "entries_upserted": len(rows_to_upsert),
+            "resolved_requests": len(resolved_items),
+            "resolved_items": resolved_items,
+            "synced_at": now_iso,
+        }
 
     # --- Learned Item Aliases ---
 
@@ -873,9 +1361,10 @@ class AuditStore:
                 hints = [str(h).strip() for h in hints_raw if isinstance(h, str) and str(h).strip()][:5]
                 hints_json = json.dumps(hints, ensure_ascii=False) if hints else None
                 ctx_snippet = str(raw.get("context_snippet") or "").strip()[:500] or None
+                src_channel_id = str(raw.get("source_channel_id") or "").strip() or None
 
                 existing = conn.execute(
-                    "SELECT status, search_hints_json, context_snippet FROM price_requests WHERE item_key = ?",
+                    "SELECT status, search_hints_json, context_snippet, source_channel_id FROM price_requests WHERE item_key = ?",
                     (key,),
                 ).fetchone()
                 if existing is None:
@@ -885,10 +1374,10 @@ class AuditStore:
                             item_key, item, variant, potions, status,
                             attempts, search_hints_json, context_snippet,
                             resolved_name, candidates_json, disambiguation_attempted,
-                            requested_at, updated_at
-                        ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, NULL, NULL, 0, ?, ?)
+                            source_channel_id, requested_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, NULL, NULL, 0, ?, ?, ?)
                         """,
-                        (key, item_name, norm_var, norm_pot, hints_json, ctx_snippet, now_iso, now_iso),
+                        (key, item_name, norm_var, norm_pot, hints_json, ctx_snippet, src_channel_id, now_iso, now_iso),
                     )
                 elif str(existing["status"]) in {"resolved", "failed"}:
                     conn.execute(
@@ -901,23 +1390,25 @@ class AuditStore:
                             context_snippet = COALESCE(?, context_snippet),
                             resolved_name = NULL, candidates_json = NULL,
                             disambiguation_attempted = 0,
+                            source_channel_id = COALESCE(?, source_channel_id),
                             requested_at = ?, updated_at = ?
                         WHERE item_key = ?
                         """,
-                        (item_name, norm_var, norm_pot, hints_json, ctx_snippet, now_iso, now_iso, key),
+                        (item_name, norm_var, norm_pot, hints_json, ctx_snippet, src_channel_id, now_iso, now_iso, key),
                     )
                 else:
-                    # Pending/claimed: enrich with hints/context if newly provided
-                    if hints_json or ctx_snippet:
+                    # Pending/claimed: enrich with hints/context/channel if newly provided
+                    if hints_json or ctx_snippet or src_channel_id:
                         conn.execute(
                             """
                             UPDATE price_requests
                             SET search_hints_json = COALESCE(?, search_hints_json),
                                 context_snippet = COALESCE(?, context_snippet),
+                                source_channel_id = COALESCE(?, source_channel_id),
                                 updated_at = ?
                             WHERE item_key = ?
                             """,
-                            (hints_json, ctx_snippet, now_iso, key),
+                            (hints_json, ctx_snippet, src_channel_id, now_iso, key),
                         )
                 enqueued.append(
                     {
@@ -927,18 +1418,83 @@ class AuditStore:
                         "potions": norm_pot,
                         "search_hints": hints,
                         "context_snippet": ctx_snippet,
+                        "source_channel_id": src_channel_id,
                     }
                 )
         return enqueued
 
     def get_price_request(self, item_key: str) -> dict[str, Any] | None:
-        """Fetch one price_requests row by item_key."""
+        """Fetch one price_requests row (including rowid) by item_key."""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM price_requests WHERE item_key = ?",
+                "SELECT rowid, * FROM price_requests WHERE item_key = ?",
                 (item_key,),
             ).fetchone()
             return dict(row) if row else None
+
+    def get_price_request_by_rowid(self, rowid: int) -> dict[str, Any] | None:
+        """Fetch one price_requests row (including rowid) by SQLite rowid."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT rowid, * FROM price_requests WHERE rowid = ?",
+                (int(rowid),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def queue_manual_price_target(
+        self,
+        item_key: str,
+        *,
+        resolved_name: str | None = None,
+        reset_only: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Re-queue a price request after a user clicks a candidate or Retry button."""
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT rowid, * FROM price_requests WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+            if not row:
+                return None
+            if reset_only:
+                conn.execute(
+                    """
+                    UPDATE price_requests
+                    SET status = 'pending',
+                        attempts = 0,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        last_error = NULL,
+                        updated_at = ?
+                    WHERE item_key = ?
+                    """,
+                    (now_iso, item_key),
+                )
+            elif resolved_name and resolved_name.strip():
+                conn.execute(
+                    """
+                    UPDATE price_requests
+                    SET status = 'pending',
+                        attempts = 0,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        last_error = NULL,
+                        resolved_name = ?,
+                        disambiguation_attempted = 1,
+                        updated_at = ?
+                    WHERE item_key = ?
+                    """,
+                    (resolved_name.strip(), now_iso, item_key),
+                )
+            else:
+                return None
+            updated = conn.execute(
+                "SELECT rowid, * FROM price_requests WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+            return dict(updated) if updated else None
 
     def update_price_request_disambiguation(
         self,
@@ -956,7 +1512,7 @@ class AuditStore:
         new_status = "failed" if mark_failed else "pending"
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM price_requests WHERE item_key = ?",
+                "SELECT rowid, * FROM price_requests WHERE item_key = ?",
                 (item_key,),
             ).fetchone()
             if not row:
@@ -984,7 +1540,7 @@ class AuditStore:
                 ),
             )
             updated = conn.execute(
-                "SELECT * FROM price_requests WHERE item_key = ?",
+                "SELECT rowid, * FROM price_requests WHERE item_key = ?",
                 (item_key,),
             ).fetchone()
             return dict(updated) if updated else None
@@ -1038,6 +1594,31 @@ class AuditStore:
                 d["claimed_at"] = now_iso
                 claimed.append(d)
             return claimed
+
+    def extend_price_request_leases(
+        self,
+        item_keys: list[str],
+        *,
+        client_id: str | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Refresh `claimed_at` on active claimed price requests when Firefox reports progress."""
+        del client_id
+        unique_keys = list(dict.fromkeys(str(k).strip() for k in item_keys if k and str(k).strip()))
+        if not unique_keys:
+            return 0
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        placeholders = ",".join("?" for _ in unique_keys)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE price_requests
+                SET claimed_at = ?, updated_at = ?
+                WHERE status = 'claimed' AND item_key IN ({placeholders})
+                """,
+                (now_iso, now_iso, *unique_keys),
+            )
+            return int(cur.rowcount)
 
     def resolve_price_request(
         self,
@@ -1111,7 +1692,7 @@ class AuditStore:
         now_iso = audit_tools.utc_now_iso(_utc_now(now))
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM price_requests WHERE item_key = ?",
+                "SELECT rowid, * FROM price_requests WHERE item_key = ?",
                 (item_key,),
             ).fetchone()
             if not row:
@@ -1148,7 +1729,7 @@ class AuditStore:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM price_requests
+                SELECT rowid, * FROM price_requests
                 WHERE status = 'failed'
                 ORDER BY updated_at DESC
                 """

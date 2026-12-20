@@ -383,8 +383,9 @@ class GeminiAuditor:
         potions: str = "NP",
         candidates: list[dict[str, object]],
         context_snippet: str = "",
+        proof_images: list[object] | None = None,
     ) -> ItemDisambiguationResult:
-        """Pick the exact Elvebredd catalog item from ambiguous candidates using ticket context."""
+        """Pick the exact Elvebredd catalog item from ambiguous candidates using ticket context and proof images."""
         from google.genai import types
 
         exact_lookup: dict[str, str] = {}
@@ -408,7 +409,11 @@ class GeminiAuditor:
             "to the EXACT item name on elvebredd.com.\n"
             "Rules:\n"
             "- Pick ONLY from the numbered candidate list below, returning the EXACT spelling.\n"
-            "- If none of the candidates match, or if the ticket context does not distinguish between "
+            "- If proof screenshot(s) are attached, visually inspect the pet/item tile(s) to identify the exact Adopt Me item "
+            "when the host's text has typos, autocorrects, or shorthand.\n"
+            "- Do NOT silently swap to a different species if the host's text clearly names one valid Adopt Me pet and the "
+            "screenshot shows a completely different pet (that is an R2 ownership proof mismatch, not a spelling typo).\n"
+            "- If none of the candidates match, or if the ticket context and images do not distinguish between "
             "multiple plausible candidates (e.g., 'dragon' with no hint whether it is Dragon vs Frost Dragon), "
             "return selected_name=null and confidence='LOW'.\n"
             "- Set is_generic_shorthand=true if raw_item is ambiguous standalone slang ('stand', 'bat', 'dragon', 'egg', 'pot') "
@@ -418,6 +423,17 @@ class GeminiAuditor:
             f"ticket_context: {context_snippet or '(none)'}\n\n"
             "Elvebredd candidates:\n" + "\n".join(cand_lines)
         )
+
+        contents: list[object] = [prompt]
+        for img in (proof_images or [])[:3]:
+            img_bytes = getattr(img, "image_bytes", None)
+            mime_type = getattr(img, "mime_type", None)
+            if not img_bytes or not mime_type:
+                continue
+            ref = getattr(img, "message_ref", "proof")
+            fname = getattr(img, "filename", "image")
+            contents.append(f"\n[Ticket proof screenshot {ref} ({fname})]:")
+            contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
 
         thinking_cfg = None
         if hasattr(types, "ThinkingConfig"):
@@ -437,7 +453,7 @@ class GeminiAuditor:
         await self.rate_limiter.acquire()
         response = await client.aio.models.generate_content(
             model=self.config.gemini_model,
-            contents=[prompt],
+            contents=contents,
             config=gen_config,
         )
         usage = getattr(response, "usage_metadata", None)

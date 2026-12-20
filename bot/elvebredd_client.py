@@ -10,6 +10,7 @@ from bot.browser_manager import BrowserManager
 from bot.item_matcher import (
     CURATED_ITEM_ALIASES,
     evaluate_candidates,
+    generate_fallback_prefix_queries,
     generate_search_queries,
     is_safe_to_learn_alias,
     resolve_curated_alias,
@@ -106,6 +107,7 @@ class ElvebreddClient:
             *,
             search_hints: list[str] | None = None,
             context_snippet: str | None = None,
+            source_channel_id: str | None = None,
         ) -> None:
             canon_name = canonical_search_name(name, store=self.store)
             norm_var = audit_tools.canonicalize_variant(variant)
@@ -126,6 +128,7 @@ class ElvebreddClient:
                             if isinstance(h, str) and str(h).strip()
                         ][:5],
                         "context_snippet": (context_snippet or "").strip()[:500] or None,
+                        "source_channel_id": (source_channel_id or "").strip() or None,
                     }
                 )
 
@@ -142,6 +145,7 @@ class ElvebreddClient:
                 str(raw.get("potions") or "NP"),
                 search_hints=raw.get("search_hints") if isinstance(raw.get("search_hints"), list) else None,
                 context_snippet=str(raw.get("context_snippet") or "") or None,
+                source_channel_id=str(raw.get("source_channel_id") or "") or None,
             )
 
         resolved: dict[str, dict[str, Any]] = {}
@@ -171,7 +175,27 @@ class ElvebreddClient:
                 if req["key"] == "frost_dragon|Normal|FR":
                     frost_shark_value = float(hit_entry["shark_value"])
             else:
-                misses.append(req)
+                fuzzy_lookup = self.store.lookup_cached_item_fuzzy(
+                    req["item"],
+                    req["variant"],
+                    req["potions"],
+                    search_hints=req.get("search_hints"),
+                    ttl_hours=b_ttl,
+                    stable_ttl_hours=s_ttl,
+                    frost_shark_value=frost_shark_value,
+                )
+                if fuzzy_lookup["status"] == "HIT" and fuzzy_lookup["entry"] is not None:
+                    matched_name = str(fuzzy_lookup.get("matched_name") or fuzzy_lookup["entry"]["item"])
+                    match_mode = str(fuzzy_lookup.get("match_mode") or "")
+                    hit_entry = {**fuzzy_lookup["entry"], "source": "cache"}
+                    resolved[req["key"]] = hit_entry
+                    resolved[fuzzy_lookup["key"]] = hit_entry
+                    if is_safe_to_learn_alias(req["item"], matched_name, match_mode=match_mode):
+                        self.store.save_learned_alias(req["item"], matched_name, source="catalog_fuzzy")
+                    if req["key"] == "frost_dragon|Normal|FR":
+                        frost_shark_value = float(hit_entry["shark_value"])
+                else:
+                    misses.append(req)
 
         if not misses:
             return resolved
@@ -387,7 +411,6 @@ class ElvebreddClient:
         """
 
         for q in queries:
-            await search_input.fill("")
             await search_input.fill(q)
             await page.wait_for_timeout(550)
             last_query = q
@@ -401,12 +424,34 @@ class ElvebreddClient:
             if decision.mode in {"exact", "high_fuzzy"} and decision.winner is not None:
                 break
 
+        has_plausible = bool(decision and any(c.score >= 0.42 for c in decision.candidates))
+        if (decision is None or decision.winner is None) and not has_plausible:
+            fallback_queries = generate_fallback_prefix_queries(
+                item,
+                already_tried={q.lower() for q in queries},
+                max_queries=4,
+            )
+            for fq in fallback_queries:
+                await search_input.fill(fq)
+                await page.wait_for_timeout(550)
+                last_query = fq
+                try:
+                    tiles = await page.evaluate(tile_js)
+                except Exception:
+                    tiles = []
+                for t in tiles or []:
+                    collected.append({"alt": t["alt"], "data_type": t["data_type"], "query_used": fq})
+                decision = evaluate_candidates(item, collected, search_hints=search_hints)
+                if decision.mode in {"exact", "high_fuzzy"} and decision.winner is not None:
+                    break
+                if any(c.score >= 0.60 for c in decision.candidates):
+                    break
+
         if decision is None or decision.winner is None:
             return None, None, decision.mode if decision else "no_match"
 
         winner = decision.winner
         if winner.query_used and winner.query_used != last_query:
-            await search_input.fill("")
             await search_input.fill(winner.query_used)
             await page.wait_for_timeout(500)
 

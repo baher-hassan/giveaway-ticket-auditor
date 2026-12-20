@@ -170,6 +170,224 @@ def _format_missing_items_bullets(missing_items: list[dict[str, str]] | None) ->
     )
 
 
+class PriceCandidatePickButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"pr_pick:(?P<rowid>\d+):(?P<idx>\d+)",
+):
+    """Persistent 1-click button to pick an Elvebredd candidate and fetch its live Shark value."""
+
+    def __init__(
+        self,
+        *,
+        rowid: int,
+        idx: int,
+        label: str,
+        row: int | None = None,
+        style: discord.ButtonStyle = discord.ButtonStyle.primary,
+    ) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label=label[:80] or f"Option {idx + 1}",
+                style=style,
+                custom_id=f"pr_pick:{int(rowid)}:{int(idx)}",
+                row=row,
+            )
+        )
+        self.rowid = int(rowid)
+        self.idx = int(idx)
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "PriceCandidatePickButton":
+        del interaction
+        return cls(
+            rowid=int(match.group("rowid")),
+            idx=int(match.group("idx")),
+            label=item.label or f"Option {int(match.group('idx')) + 1}",
+            row=item.row,
+            style=item.style or discord.ButtonStyle.primary,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        handler = getattr(interaction.client, "_handle_price_pick_button", None)
+        if callable(handler):
+            await handler(interaction, self.rowid, self.idx)
+
+
+class PriceRetryButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"pr_retry:(?P<rowid>\d+)",
+):
+    """Persistent 1-click button to retry a failed Elvebredd lookup via Firefox."""
+
+    def __init__(
+        self,
+        *,
+        rowid: int,
+        label: str = "Retry Lookup",
+        row: int | None = None,
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+    ) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label=label[:80] or "Retry Lookup",
+                style=style,
+                custom_id=f"pr_retry:{int(rowid)}",
+                emoji="🔄",
+                row=row,
+            )
+        )
+        self.rowid = int(rowid)
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "PriceRetryButton":
+        del interaction
+        return cls(
+            rowid=int(match.group("rowid")),
+            label=item.label or "Retry Lookup",
+            row=item.row,
+            style=item.style or discord.ButtonStyle.secondary,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        handler = getattr(interaction.client, "_handle_price_retry_button", None)
+        if callable(handler):
+            await handler(interaction, self.rowid)
+
+
+class PriceCustomNameModal(discord.ui.Modal):
+    """Modal prompting the user for an exact Elvebredd catalog item name."""
+
+    def __init__(
+        self,
+        *,
+        rowid: int,
+        raw_item: str,
+        variant: str,
+        potions: str,
+    ) -> None:
+        super().__init__(title="Enter Exact Elvebredd Name")
+        self.rowid = int(rowid)
+        label_text = f"Exact name for {raw_item[:22]} ({variant} {potions})"[:45]
+        self.item_input: discord.ui.TextInput[PriceCustomNameModal] = discord.ui.TextInput(
+            label=label_text,
+            placeholder="e.g. Princess Capuchin Monkey",
+            required=True,
+            max_length=120,
+        )
+        self.add_item(self.item_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        handler = getattr(interaction.client, "_handle_price_custom_name_submit", None)
+        if callable(handler):
+            await handler(interaction, self.rowid, str(self.item_input.value or "").strip())
+
+
+class PriceCustomNameButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"pr_custom:(?P<rowid>\d+)",
+):
+    """Persistent 1-click button that opens a modal to type the exact Elvebredd item name."""
+
+    def __init__(
+        self,
+        *,
+        rowid: int,
+        label: str = "Exact Name",
+        row: int | None = None,
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+    ) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label=label[:80] or "Exact Name",
+                style=style,
+                custom_id=f"pr_custom:{int(rowid)}",
+                emoji="✏️",
+                row=row,
+            )
+        )
+        self.rowid = int(rowid)
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "PriceCustomNameButton":
+        del interaction
+        return cls(
+            rowid=int(match.group("rowid")),
+            label=item.label or "Exact Name",
+            row=item.row,
+            style=item.style or discord.ButtonStyle.secondary,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        handler = getattr(interaction.client, "_handle_price_custom_name_button", None)
+        if callable(handler):
+            await handler(interaction, self.rowid)
+
+
+def build_failed_price_view(failed_items: list[dict[str, Any]]) -> discord.ui.View | None:
+    """Build a persistent Discord view with up to 3 candidates + Exact Name + Retry per row (<=5 buttons)."""
+    view = discord.ui.View(timeout=None)
+    added = False
+    for row_idx, f in enumerate(failed_items[:4]):
+        rowid_val = f.get("rowid")
+        if rowid_val is None:
+            continue
+        rowid = int(rowid_val)
+        raw_cands = f.get("candidates_json")
+        cands: list[str] = []
+        if raw_cands:
+            try:
+                parsed = json.loads(str(raw_cands))
+                if isinstance(parsed, list):
+                    for c in parsed[:3]:
+                        if isinstance(c, dict):
+                            cname = str(c.get("name") or c.get("alt") or "").strip()
+                            if cname:
+                                cands.append(cname)
+            except Exception:
+                cands = []
+        for idx, cname in enumerate(cands):
+            view.add_item(
+                PriceCandidatePickButton(
+                    rowid=rowid,
+                    idx=idx,
+                    label=cname[:80],
+                    row=row_idx,
+                )
+            )
+            added = True
+        view.add_item(
+            PriceCustomNameButton(
+                rowid=rowid,
+                label="Exact Name",
+                row=row_idx,
+            )
+        )
+        view.add_item(
+            PriceRetryButton(
+                rowid=rowid,
+                label="Retry Lookup",
+                row=row_idx,
+            )
+        )
+        added = True
+    return view if added else None
+
+
 class TicketAuditorBot(discord.Client):
     """Discord bot orchestrating background audit jobs, User-App commands, and private server logs."""
 
@@ -260,8 +478,18 @@ class TicketAuditorBot(discord.Client):
         if ready_price_jobs:
             logger.info("Re-queued %d ready price_pending job(s).", len(ready_price_jobs))
 
+        # Auto-requeue any expired dependencies (e.g. Frost Dragon FR >24h) for paused price_pending jobs
+        expired_deps = self.store.requeue_expired_price_pending_dependencies(
+            ttl_hours=self.config.elvebredd_boundary_ttl_hours,
+            stable_ttl_hours=self.config.elvebredd_stable_ttl_hours,
+        )
+        if expired_deps:
+            logger.info("Re-queued %d expired price_pending dependency item(s).", len(expired_deps))
+
         if self.price_bridge is not None:
             await self.price_bridge.start()
+
+        self.add_dynamic_items(PriceCandidatePickButton, PriceCustomNameButton, PriceRetryButton)
 
         # Sync commands globally ONLY (never duplicate onto private_guild_id) and clear stale guild copies
         cmd_hash = compute_command_tree_hash(self.tree, self.config.private_guild_id)
@@ -521,7 +749,7 @@ class TicketAuditorBot(discord.Client):
             summary = ", ".join(
                 f"`{r['item']} ({r['variant']} {r['potions']}) = {r['shark_value']}`"
                 for r in resolved_items[:6]
-            )
+            ) or "catalog sync"
             logger.info(
                 "Browser bridge resolved %d price(s); auto-resuming %d ticket(s).",
                 len(resolved_items),
@@ -542,14 +770,217 @@ class TicketAuditorBot(discord.Client):
         potions: str,
         candidates: list[dict[str, Any]],
         context_snippet: str = "",
+        item_key: str = "",
+        source_channel_id: str | None = None,
     ) -> Any:
-        """Delegate ambiguous Elvebredd candidate selection to Layer-2 Gemini disambiguation."""
+        """Delegate ambiguous Elvebredd candidate selection to multimodal Layer-2 Gemini disambiguation."""
+        proof_images = self.pipeline.get_staged_proof_images(
+            item_key, channel_id=source_channel_id
+        )
         return await self.llm.disambiguate_item(
             raw_item=raw_item,
             variant=variant,
             potions=potions,
             candidates=candidates,
             context_snippet=context_snippet,
+            proof_images=proof_images,
+        )
+
+    async def _dispatch_manual_price_requeue(
+        self,
+        interaction: discord.Interaction,
+        row: dict[str, Any],
+        target_label: str,
+        *,
+        action_verb: str,
+        disable_rowid: int | None = None,
+    ) -> None:
+        pushed = 0
+        bridge_ready = False
+        if self.price_bridge is not None:
+            pushed = await self.price_bridge.push_pending_jobs()
+            bridge_ready = self.price_bridge.is_ready_for_lookups
+
+        if pushed > 0 or bridge_ready:
+            msg = (
+                f"🔄 {action_verb} **{target_label}** for `{row['item']}` "
+                f"(`{row['variant']}` `{row['potions']}`) — fetching live Shark value via Firefox..."
+            )
+        else:
+            msg = (
+                f"📥 Saved **{target_label}** for `{row['item']}` "
+                f"(`{row['variant']}` `{row['potions']}`) — Firefox extension is offline, "
+                "so it will auto-fetch & resume as soon as Firefox reconnects."
+            )
+
+        edited = False
+        if disable_rowid is not None and getattr(interaction, "message", None) is not None:
+            try:
+                view = discord.ui.View.from_message(interaction.message)
+                target_prefixes = (
+                    f"pr_pick:{disable_rowid}:",
+                    f"pr_custom:{disable_rowid}",
+                    f"pr_retry:{disable_rowid}",
+                )
+                for child in view.children:
+                    cid = getattr(child, "custom_id", "") or ""
+                    if cid.startswith(target_prefixes):
+                        child.disabled = True  # type: ignore[attr-defined]
+                await interaction.response.edit_message(view=view)
+                await interaction.followup.send(msg, ephemeral=True)
+                edited = True
+            except Exception:
+                edited = False
+        if not edited:
+            await interaction.response.send_message(msg, ephemeral=True)
+
+    async def _handle_price_pick_button(
+        self,
+        interaction: discord.Interaction,
+        rowid: int,
+        idx: int,
+    ) -> None:
+        if not self._is_allowed(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ You are not authorized to run this auditor.", ephemeral=True
+            )
+            return
+        row = self.store.get_price_request_by_rowid(rowid)
+        if not row:
+            await interaction.response.send_message(
+                "⚠️ Price request record no longer exists.", ephemeral=True
+            )
+            return
+        raw_cands = row.get("candidates_json")
+        cands: list[str] = []
+        if raw_cands:
+            try:
+                parsed = json.loads(str(raw_cands))
+                if isinstance(parsed, list):
+                    cands = [
+                        str(c.get("name") or c.get("alt") or "").strip()
+                        for c in parsed[:4]
+                        if isinstance(c, dict) and (c.get("name") or c.get("alt"))
+                    ]
+            except Exception:
+                cands = []
+        if not (0 <= idx < len(cands)):
+            await interaction.response.send_message(
+                "⚠️ That candidate option is no longer available.", ephemeral=True
+            )
+            return
+        chosen_name = cands[idx]
+        updated = self.store.queue_manual_price_target(
+            row["item_key"], resolved_name=chosen_name
+        )
+        if not updated:
+            await interaction.response.send_message(
+                "⚠️ Failed to re-queue price request.", ephemeral=True
+            )
+            return
+        await self._dispatch_manual_price_requeue(
+            interaction,
+            updated,
+            chosen_name,
+            action_verb="Selected",
+            disable_rowid=rowid,
+        )
+
+    async def _handle_price_custom_name_button(
+        self,
+        interaction: discord.Interaction,
+        rowid: int,
+    ) -> None:
+        if not self._is_allowed(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ You are not authorized to run this auditor.", ephemeral=True
+            )
+            return
+        row = self.store.get_price_request_by_rowid(rowid)
+        if not row:
+            await interaction.response.send_message(
+                "⚠️ Price request record no longer exists.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(
+            PriceCustomNameModal(
+                rowid=rowid,
+                raw_item=str(row["item"]),
+                variant=str(row["variant"]),
+                potions=str(row["potions"]),
+            )
+        )
+
+    async def _handle_price_custom_name_submit(
+        self,
+        interaction: discord.Interaction,
+        rowid: int,
+        exact_name: str,
+    ) -> None:
+        if not self._is_allowed(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ You are not authorized to run this auditor.", ephemeral=True
+            )
+            return
+        cleaned = exact_name.strip()
+        if not cleaned:
+            await interaction.response.send_message(
+                "⚠️ Please enter a non-empty Elvebredd item name.", ephemeral=True
+            )
+            return
+        row = self.store.get_price_request_by_rowid(rowid)
+        if not row:
+            await interaction.response.send_message(
+                "⚠️ Price request record no longer exists.", ephemeral=True
+            )
+            return
+        updated = self.store.queue_manual_price_target(
+            row["item_key"], resolved_name=cleaned
+        )
+        if not updated:
+            await interaction.response.send_message(
+                "⚠️ Failed to re-queue price request.", ephemeral=True
+            )
+            return
+        await self._dispatch_manual_price_requeue(
+            interaction,
+            updated,
+            cleaned,
+            action_verb="Set exact name",
+            disable_rowid=None,
+        )
+
+    async def _handle_price_retry_button(
+        self,
+        interaction: discord.Interaction,
+        rowid: int,
+    ) -> None:
+        if not self._is_allowed(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ You are not authorized to run this auditor.", ephemeral=True
+            )
+            return
+        row = self.store.get_price_request_by_rowid(rowid)
+        if not row:
+            await interaction.response.send_message(
+                "⚠️ Price request record no longer exists.", ephemeral=True
+            )
+            return
+        updated = self.store.queue_manual_price_target(
+            row["item_key"], reset_only=True
+        )
+        if not updated:
+            await interaction.response.send_message(
+                "⚠️ Failed to re-queue price request.", ephemeral=True
+            )
+            return
+        target_label = str(updated.get("resolved_name") or updated["item"]).strip()
+        await self._dispatch_manual_price_requeue(
+            interaction,
+            updated,
+            target_label,
+            action_verb="Retrying",
+            disable_rowid=None,
         )
 
     async def _on_bridge_prices_failed(self, failed_items: list[dict[str, Any]]) -> None:
@@ -573,13 +1004,21 @@ class TicketAuditorBot(discord.Client):
                 except Exception:
                     pass
             lines.append(line)
+        view = build_failed_price_view(failed_items)
+        msg_text = (
+            "⚠️ **Browser bridge couldn't look up item(s) on Elvebredd after retries:**\n"
+            + "\n".join(lines)
+            + "\nClick a button below to fetch via Firefox & auto-resume (or use `/price` manually if none match)."
+        )
         ch = await self._get_log_channel()
         if ch is not None:
-            await ch.send(
-                "⚠️ **Browser bridge couldn't look up item(s) on Elvebredd after retries:**\n"
-                + "\n".join(lines)
-                + "\nAdd the Shark value manually with `/price` to auto-resume any paused ticket."
-            )
+            if view is not None:
+                try:
+                    await ch.send(msg_text, view=view)
+                except TypeError:
+                    await ch.send(msg_text)
+            else:
+                await ch.send(msg_text)
 
     # --- 24/7 Maintenance Loop (Heartbeat, Idle Browser, Auth Auto-Resume, Backups) ---
 
@@ -1096,6 +1535,10 @@ class TicketAuditorBot(discord.Client):
                     )
                     bridge_str = f"🔴 Offline ({last_txt})"
                 bridge_str += f" • Pending lookups: **{bstatus['pending_price_count']}**"
+                if bstatus.get("catalog_version"):
+                    cat_cnt = bstatus.get("catalog_count")
+                    cat_txt = f"v{bstatus['catalog_version']}" + (f" ({cat_cnt:,} items)" if cat_cnt else "")
+                    bridge_str += f" • Catalog: `{cat_txt}`"
             else:
                 bridge_str = "⚪ Disabled (`PRICE_BRIDGE_ENABLED=false`)"
             embed.add_field(name="Elvebredd Price Bridge", value=bridge_str, inline=False)

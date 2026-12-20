@@ -216,8 +216,8 @@ def generate_search_queries(
     max_queries: int = 6,
 ) -> list[str]:
     """Generate a prioritized, deduplicated list of Elvebredd search box queries (max 6)."""
-    if exact_target and exact_target.strip():
-        return [exact_target.strip()]
+    effective_exact = (exact_target or "").strip()
+    source_name = effective_exact or item_name
 
     queries: list[str] = []
     seen: set[str] = set()
@@ -231,19 +231,21 @@ def generate_search_queries(
             seen.add(key)
             queries.append(cleaned)
 
-    # 1. Curated alias (if any) & raw name
-    alias = resolve_curated_alias(item_name)
-    if alias:
-        _push(alias)
-    _push(item_name)
+    # 1. Curated alias (if any) & target/raw name
+    if not effective_exact:
+        alias = resolve_curated_alias(source_name)
+        if alias:
+            _push(alias)
+    _push(source_name)
 
-    # 2. Pass-1 Gemini search hints
-    for hint in search_hints or []:
-        if isinstance(hint, str):
-            _push(hint)
+    # 2. Pass-1 Gemini search hints (only for non-exact searches)
+    if not effective_exact:
+        for hint in search_hints or []:
+            if isinstance(hint, str):
+                _push(hint)
 
     # 3. Stemmed full phrase (e.g. "classic trading stand" -> "classic trade stand")
-    raw_tokens = tokenize(item_name)
+    raw_tokens = tokenize(source_name)
     stemmed_tokens = [stem_token(t) for t in raw_tokens]
     if stemmed_tokens:
         _push(" ".join(stemmed_tokens))
@@ -264,6 +266,44 @@ def generate_search_queries(
         _push(tok)
 
     return queries[: max(1, int(max_queries))]
+
+
+def generate_fallback_prefix_queries(
+    item_name: str,
+    *,
+    already_tried: set[str] | None = None,
+    max_queries: int = 4,
+) -> list[str]:
+    """Generate prefix/suffix probes for typo'd words when normal search finds no plausible items."""
+    raw_tokens = tokenize(item_name)
+    content = [t for t in raw_tokens if t and t not in _STOPWORDS and len(t) >= 4]
+    if not content:
+        return []
+
+    top_tokens = sorted(
+        dict.fromkeys(content),
+        key=lambda tok: (-len(tok), content.index(tok)),
+    )[:2]
+
+    seen: set[str] = {q.strip().lower() for q in (already_tried or set()) if q and q.strip()}
+    probes: list[str] = []
+
+    def _push(q: str) -> None:
+        cleaned = q.strip().lower()
+        if len(cleaned) < 3 or cleaned in seen:
+            return
+        seen.add(cleaned)
+        probes.append(cleaned)
+
+    for tok in top_tokens:
+        if len(tok) >= 5:
+            _push(tok[:4])
+        if len(tok) >= 4:
+            _push(tok[:3])
+        if len(tok) >= 6:
+            _push(tok[-4:])
+
+    return probes[: max(1, int(max_queries))]
 
 
 def _levenshtein(a: str, b: str) -> int:
@@ -321,9 +361,13 @@ def _token_similarity(query: str, candidate: str) -> float:
             if sim > best_sim:
                 best_sim = sim
                 best_idx = idx
-        if best_idx >= 0 and best_sim >= 0.72:
-            matched_q += best_sim
-            used_c.add(best_idx)
+        if best_idx >= 0:
+            ct_best = c_toks[best_idx]
+            min_len = min(len(qt), len(ct_best))
+            min_sim = 0.68 if (min_len >= 6 and qt[0] == ct_best[0]) else 0.72
+            if best_sim >= min_sim:
+                matched_q += best_sim
+                used_c.add(best_idx)
 
     precision = matched_q / float(len(c_toks))
     recall = matched_q / float(len(q_toks))
@@ -447,6 +491,9 @@ def evaluate_candidates(
     # Exact match (or exact match to one of the explicit hints / exact_target)
     if top.score >= 0.999:
         return MatchDecision(mode="exact", winner=top, candidates=ranked[:top_k])
+
+    if exact_target and exact_target.strip():
+        return MatchDecision(mode="no_match", winner=None, candidates=ranked[:top_k])
 
     # High-confidence unambiguous fuzzy match (e.g. "Classic Trading Stand" -> "Classic Trade Stand")
     q_tokens = [t for t in tokenize(exact_target or query) if t not in _STOPWORDS]

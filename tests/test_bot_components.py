@@ -1143,6 +1143,8 @@ class TestHostingReadiness(unittest.TestCase):
                     sqlite_db_path=root / "data" / "auditor.db",
                     local_timezone_offset_hours=0.0,
                     log_level="WARNING",
+                    price_bridge_enabled=True,
+                    price_bridge_token="test-bridge-token",
                 )
                 store = AuditStore(
                     db_path=cfg.sqlite_db_path,
@@ -1776,6 +1778,58 @@ class TestHostingReadiness(unittest.TestCase):
         self.assertIsNone(amb.winner)
         self.assertEqual(len(amb.candidates), 3)
 
+        # Autocorrected pet typo ("Princess Cappuccino Monkey" -> "Princess Capuchin Monkey") resolves via high_fuzzy
+        cap_dec = evaluate_candidates(
+            "Princess Cappuccino Monkey",
+            [
+                {"alt": "Princess Capuchin Monkey", "data_type": "pets", "query_used": "princess"},
+                {"alt": "Princess Carriage", "data_type": "vehicles", "query_used": "princess"},
+                {"alt": "Princess Mare", "data_type": "pets", "query_used": "princess"},
+            ],
+        )
+        self.assertEqual(cap_dec.mode, "high_fuzzy")
+        self.assertIsNotNone(cap_dec.winner)
+        self.assertEqual(cap_dec.winner.name, "Princess Capuchin Monkey")
+        self.assertTrue(
+            is_safe_to_learn_alias(
+                "Princess Cappuccino Monkey",
+                "Princess Capuchin Monkey",
+                match_mode="high_fuzzy",
+            )
+        )
+
+        # exact_target keeps exact name first, adds safe sub-query fallbacks, and strictly requires exact match
+        exact_qs = generate_search_queries(
+            "Princess Cappuccino Monkey",
+            exact_target="Princess Capuchin Monkey",
+        )
+        self.assertEqual(exact_qs[0], "Princess Capuchin Monkey")
+        self.assertIn("princess", [q.lower() for q in exact_qs])
+        self.assertIn("capuchin", [q.lower() for q in exact_qs])
+
+        exact_hit = evaluate_candidates(
+            "Princess Cappuccino Monkey",
+            [
+                {"alt": "Princess Capuchin Monkey", "data_type": "pets", "query_used": "princess"},
+                {"alt": "Princess Carriage", "data_type": "vehicles", "query_used": "princess"},
+            ],
+            exact_target="Princess Capuchin Monkey",
+        )
+        self.assertEqual(exact_hit.mode, "exact")
+        self.assertIsNotNone(exact_hit.winner)
+        self.assertEqual(exact_hit.winner.name, "Princess Capuchin Monkey")
+
+        exact_miss = evaluate_candidates(
+            "Princess Cappuccino Monkey",
+            [
+                {"alt": "Royal Capuchin Monkey", "data_type": "pets", "query_used": "capuchin"},
+                {"alt": "Capuchin Monkey", "data_type": "pets", "query_used": "capuchin"},
+            ],
+            exact_target="Princess Capuchin Monkey",
+        )
+        self.assertEqual(exact_miss.mode, "no_match")
+        self.assertIsNone(exact_miss.winner)
+
         # Alias learning safety: unambiguous multi-word typo allowed; generic shorthand rejected
         self.assertTrue(
             is_safe_to_learn_alias(
@@ -1964,6 +2018,765 @@ class TestHostingReadiness(unittest.TestCase):
                     store.close()
 
         asyncio.run(_run())
+
+    def test_fallback_prefix_queries_and_typo_probes(self) -> None:
+        from bot.item_matcher import generate_fallback_prefix_queries
+
+        self.assertEqual(generate_fallback_prefix_queries("turle"), ["turl", "tur"])
+        self.assertEqual(generate_fallback_prefix_queries("kangroo"), ["kang", "kan", "groo"])
+        self.assertEqual(generate_fallback_prefix_queries("kapybara"), ["kapy", "kap", "bara"])
+        deduped = generate_fallback_prefix_queries(
+            "kapybara", already_tried={"kapy", "kap"}, max_queries=4
+        )
+        self.assertEqual(deduped, ["bara"])
+        self.assertEqual(generate_fallback_prefix_queries("cat"), [])
+        self.assertLessEqual(
+            len(generate_fallback_prefix_queries("princess cappuccino monkey", max_queries=4)), 4
+        )
+
+    def test_multimodal_layer2_staging_and_disambiguate_images(self) -> None:
+        from bot.llm_auditor import GeminiAuditor, ItemDisambiguationResult
+        from bot.pipeline import AuditPipeline
+        from bot.transcript_parser import ProcessedImage
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                root = Path(td)
+                cfg = BotConfig(
+                    project_root=root,
+                    discord_bot_token="test-token",
+                    private_guild_id=123,
+                    audit_log_channel_id=456,
+                    queue_channel_id=789,
+                    allowed_user_ids=frozenset({42}),
+                    gemini_api_key="test-key",
+                    gemini_model="gemini-2.5-flash",
+                    gemini_rpm_limit=10,
+                    gemini_rpd_limit=250,
+                    gemini_escalation_model=None,
+                    enable_context_cache=False,
+                    tickettool_auth_state=root / "secrets" / "auth.json",
+                    playwright_headless=True,
+                    tickettool_cooldown_seconds=0.0,
+                    elvebredd_cooldown_seconds=0.0,
+                    sqlite_db_path=root / "data" / "auditor.db",
+                    local_timezone_offset_hours=0.0,
+                    log_level="WARNING",
+                    price_bridge_enabled=True,
+                    price_bridge_token="test-bridge-token",
+                )
+                store = AuditStore(
+                    db_path=cfg.sqlite_db_path,
+                    audit_index_path=cfg.audit_index_path,
+                    elvebredd_cache_path=cfg.elvebredd_cache_path,
+                )
+                store.initialize()
+
+                buf = io.BytesIO()
+                Image.new("RGB", (16, 16), color=(255, 80, 180)).save(buf, format="PNG")
+                img_bytes = buf.getvalue()
+
+                captured_staged_images: list[object] = []
+
+                class SpyFetcher:
+                    async def fetch_from_tickettool(self, url: str) -> FetchedTranscript:
+                        return FetchedTranscript(
+                            url=url,
+                            channel_id="1583306609730519060",
+                            bucket_id="1410644140421021757",
+                            slug="closed-0001",
+                            html=SAMPLE_HTML,
+                            source="tickettool",
+                            attachments={
+                                "https://cdn.discordapp.com/attachments/1/2/proof.png": DownloadedAttachment(
+                                    url="https://cdn.discordapp.com/attachments/1/2/proof.png",
+                                    filename="proof.png",
+                                    status="VERIFIED",
+                                    content_type="image/png",
+                                    data=img_bytes,
+                                )
+                            },
+                        )
+
+                class SpyLLM:
+                    async def analyze_transcript(self, parsed) -> LLMCallResult:
+                        # Inject a verified processed image so staging returns bytes deterministically
+                        parsed.processed_images.append(
+                            ProcessedImage(
+                                message_ref="M2 (Attachment 1)",
+                                author="donor_user",
+                                filename="proof.png",
+                                url="https://cdn.discordapp.com/attachments/1/2/proof.png",
+                                status="VERIFIED",
+                                mime_type="image/png",
+                                image_bytes=img_bytes,
+                            )
+                        )
+                        ext = TicketAIExtraction(
+                            donor=DonorExtract(username="donor_user"),
+                            main_staff=["staff_mod"],
+                            requested_type="GIVEAWAY",
+                            posted_link="https://discord.com/channels/1128017896648491068/1131276440839659580/1589999999999990001",
+                            form_details=FormDetailsExtract(
+                                item_category="ADOPT_ME",
+                                duration_minutes=2880,
+                                claim_time_minutes=1440,
+                                winner_count=1,
+                                bypasser_count=0,
+                                total_item_count=1,
+                                is_drawing=False,
+                            ),
+                            per_winner_payouts=[
+                                WinnerPayoutExtract(
+                                    winner_index=1,
+                                    items=[
+                                        PayoutItemExtract(
+                                            name="Mystery Monkey",
+                                            variant="N",
+                                            potions="R",
+                                            quantity=1,
+                                        )
+                                    ],
+                                )
+                            ],
+                            image_checks=[
+                                ImageCheckExtract(
+                                    message_ref="M2 (Attachment 1)",
+                                    status="VERIFIED",
+                                    proof_type="INVENTORY",
+                                    observed_items=[],
+                                    notes="NR pink princess monkey tile",
+                                )
+                            ],
+                        )
+                        return LLMCallResult(
+                            extraction=ext,
+                            tokens_in=10,
+                            tokens_out=10,
+                            model_used="gemini-2.5-flash",
+                        )
+
+                pipeline_ref: list[AuditPipeline] = []
+
+                class SpyElvebredd:
+                    async def resolve_items(self, items, include_frost_baseline=True):
+                        self.last_items = items
+                        key = audit_tools.normalize_item_key("Mystery Monkey", "N", "R")
+                        captured_staged_images.extend(
+                            pipeline_ref[0].get_staged_proof_images(
+                                key, channel_id=items[0].get("source_channel_id")
+                            )
+                        )
+                        return {
+                            "frost_dragon|Normal|FR": {"item": "Frost Dragon", "variant": "Normal", "potions": "FR", "shark_value": 150.0},
+                            key: {"item": "Princess Capuchin Monkey", "variant": "N", "potions": "R", "shark_value": 4.31},
+                        }
+
+                    async def check_value_updates_history(self, item_names):
+                        return {"checked": False, "historical_notes": None}
+
+                elve = SpyElvebredd()
+                pipe = AuditPipeline(
+                    config=cfg,
+                    store=store,
+                    fetcher=SpyFetcher(),  # type: ignore[arg-type]
+                    elvebredd=elve,  # type: ignore[arg-type]
+                    llm=SpyLLM(),  # type: ignore[arg-type]
+                )
+                pipeline_ref.append(pipe)
+                await pipe.run_ticket(url=SAMPLE_URL)
+                self.assertEqual(len(captured_staged_images), 1)
+                self.assertEqual(captured_staged_images[0].mime_type, "image/png")
+                self.assertEqual(elve.last_items[0]["source_channel_id"], audit_tools.parse_ticket_url(SAMPLE_URL)["channel_id"])
+                # Cleared after successful resolution
+                self.assertEqual(
+                    pipe.get_staged_proof_images(
+                        "mystery_monkey|N|R",
+                        channel_id=audit_tools.parse_ticket_url(SAMPLE_URL)["channel_id"],
+                    ),
+                    [],
+                )
+
+                # Verify GeminiAuditor.disambiguate_item attaches image Part bytes when provided
+                captured_contents: list[list[object]] = []
+
+                class FakeModels:
+                    async def generate_content(self, *, model, contents, config):
+                        captured_contents.append(list(contents))
+                        return SimpleNamespace(
+                            parsed=ItemDisambiguationResult(
+                                selected_name="Princess Capuchin Monkey",
+                                confidence="HIGH",
+                                is_generic_shorthand=False,
+                                reason="Matches screenshot.",
+                            ),
+                            usage_metadata=SimpleNamespace(prompt_token_count=20, candidates_token_count=5),
+                        )
+
+                auditor = GeminiAuditor(cfg, store)
+                auditor._client = SimpleNamespace(aio=SimpleNamespace(models=FakeModels()))
+                res = await auditor.disambiguate_item(
+                    raw_item="Princess Cappuccino Monkey",
+                    variant="N",
+                    potions="R",
+                    candidates=[{"name": "Princess Capuchin Monkey", "type": "pets", "score": 0.9}],
+                    proof_images=captured_staged_images,
+                )
+                self.assertEqual(res.selected_name, "Princess Capuchin Monkey")
+                self.assertEqual(len(captured_contents), 1)
+                self.assertGreaterEqual(len(captured_contents[0]), 3)
+                self.assertIn("proof screenshot", str(captured_contents[0][1]).lower())
+
+                # Text-only fallback works when proof_images is empty
+                await auditor.disambiguate_item(
+                    raw_item="Princess Cappuccino Monkey",
+                    variant="N",
+                    potions="R",
+                    candidates=[{"name": "Princess Capuchin Monkey", "type": "pets", "score": 0.9}],
+                    proof_images=[],
+                )
+                self.assertEqual(len(captured_contents[1]), 1)
+                store.close()
+
+        asyncio.run(_run())
+
+    def test_storage_rowid_manual_target_and_discord_dynamic_buttons(self) -> None:
+        import re
+        import discord
+        from bot.discord_bot import (
+            PriceCandidatePickButton,
+            PriceCustomNameButton,
+            PriceCustomNameModal,
+            PriceRetryButton,
+            build_failed_price_view,
+        )
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                root = Path(td)
+                cfg = BotConfig(
+                    project_root=root,
+                    discord_bot_token="test-token",
+                    private_guild_id=123,
+                    audit_log_channel_id=456,
+                    queue_channel_id=789,
+                    allowed_user_ids=frozenset({42}),
+                    gemini_api_key="test-key",
+                    gemini_model="gemini-2.5-flash",
+                    gemini_rpm_limit=10,
+                    gemini_rpd_limit=250,
+                    gemini_escalation_model=None,
+                    enable_context_cache=False,
+                    tickettool_auth_state=root / "secrets" / "auth.json",
+                    playwright_headless=True,
+                    tickettool_cooldown_seconds=0.0,
+                    elvebredd_cooldown_seconds=0.0,
+                    sqlite_db_path=root / "data" / "auditor.db",
+                    local_timezone_offset_hours=0.0,
+                    log_level="WARNING",
+                    price_bridge_enabled=True,
+                    price_bridge_token="test-bridge-token",
+                )
+                bot = TicketAuditorBot(cfg)
+                bot.store.initialize()
+                try:
+                    enq = bot.store.enqueue_price_requests(
+                        [
+                            {
+                                "item": "Princess Cappuccino Monkey",
+                                "variant": "N",
+                                "potions": "R",
+                                "source_channel_id": "1583306609730519060",
+                            }
+                        ]
+                    )[0]
+                    cands = [
+                        {"name": "Princess Capuchin Monkey", "type": "pets", "score": 0.91},
+                        {"name": "Princess Mare", "type": "pets", "score": 0.43},
+                    ]
+                    failed = bot.store.update_price_request_disambiguation(
+                        enq["item_key"],
+                        resolved_name=None,
+                        candidates=cands,
+                        mark_failed=True,
+                        error="Uncertain",
+                    )
+                    self.assertIsNotNone(failed)
+                    rowid = int(failed["rowid"])
+                    fetched = bot.store.get_price_request_by_rowid(rowid)
+                    self.assertIsNotNone(fetched)
+                    self.assertEqual(fetched["source_channel_id"], "1583306609730519060")
+
+                    # View layout: 2 candidate buttons + Exact Name + Retry = 4 buttons on row 0
+                    view = build_failed_price_view([failed])
+                    self.assertIsNotNone(view)
+                    self.assertEqual(len(view.children), 4)
+
+                    # 5 candidates are capped at 3 + Exact Name + Retry = 5 buttons per row
+                    five_cands = [
+                        {"name": f"Cand {i}", "type": "pets", "score": 0.5}
+                        for i in range(5)
+                    ]
+                    view_capped = build_failed_price_view(
+                        [{**failed, "candidates_json": json.dumps(five_cands)}]
+                    )
+                    self.assertIsNotNone(view_capped)
+                    self.assertEqual(len(view_capped.children), 5)
+
+                    # DynamicItem regex roundtrip (simulating restart)
+                    match_pick = re.fullmatch(
+                        PriceCandidatePickButton.__discord_ui_compiled_template__,
+                        f"pr_pick:{rowid}:0",
+                    )
+                    self.assertIsNotNone(match_pick)
+                    dummy_btn = discord.ui.Button(label="Princess Capuchin Monkey", custom_id=f"pr_pick:{rowid}:0")
+                    pick_item = await PriceCandidatePickButton.from_custom_id(None, dummy_btn, match_pick)  # type: ignore[arg-type]
+                    self.assertEqual(pick_item.rowid, rowid)
+                    self.assertEqual(pick_item.idx, 0)
+
+                    match_custom = re.fullmatch(
+                        PriceCustomNameButton.__discord_ui_compiled_template__,
+                        f"pr_custom:{rowid}",
+                    )
+                    self.assertIsNotNone(match_custom)
+                    dummy_custom = discord.ui.Button(label="Exact Name", custom_id=f"pr_custom:{rowid}")
+                    custom_item = await PriceCustomNameButton.from_custom_id(None, dummy_custom, match_custom)  # type: ignore[arg-type]
+                    self.assertEqual(custom_item.rowid, rowid)
+                    modal = PriceCustomNameModal(
+                        rowid=rowid,
+                        raw_item="Princess Cappuccino Monkey",
+                        variant="N",
+                        potions="R",
+                    )
+                    self.assertLessEqual(len(modal.item_input.label), 45)
+
+                    match_retry = re.fullmatch(
+                        PriceRetryButton.__discord_ui_compiled_template__,
+                        f"pr_retry:{rowid}",
+                    )
+                    self.assertIsNotNone(match_retry)
+                    dummy_retry = discord.ui.Button(label="Retry Lookup", custom_id=f"pr_retry:{rowid}")
+                    retry_item = await PriceRetryButton.from_custom_id(None, dummy_retry, match_retry)  # type: ignore[arg-type]
+                    self.assertEqual(retry_item.rowid, rowid)
+
+                    # Spy push_pending_jobs
+                    pushed_count = 0
+
+                    async def _fake_push(*, limit: int = 8) -> int:
+                        nonlocal pushed_count
+                        pushed_count += 1
+                        return 1
+
+                    bot.price_bridge.push_pending_jobs = _fake_push  # type: ignore[method-assign]
+
+                    def _make_interaction(user_id: int):
+                        sent: list[str] = []
+
+                        class FakeResp:
+                            async def send_message(self, content: str, ephemeral: bool = False):
+                                sent.append(content)
+
+                        return SimpleNamespace(user=SimpleNamespace(id=user_id), response=FakeResp(), message=None), sent
+
+                    # Unauthorized user is rejected
+                    unauth_i, unauth_sent = _make_interaction(9999)
+                    await bot._handle_price_pick_button(unauth_i, rowid, 0)  # type: ignore[arg-type]
+                    self.assertTrue(any("not authorized" in s.lower() for s in unauth_sent))
+                    self.assertEqual(bot.store.get_price_request_by_rowid(rowid)["status"], "failed")
+
+                    # Authorized user picks candidate -> sets resolved_name + re-queues + pushes WS
+                    auth_i, auth_sent = _make_interaction(42)
+                    await bot._handle_price_pick_button(auth_i, rowid, 0)  # type: ignore[arg-type]
+                    after_pick = bot.store.get_price_request_by_rowid(rowid)
+                    self.assertEqual(after_pick["status"], "pending")
+                    self.assertEqual(after_pick["attempts"], 0)
+                    self.assertEqual(after_pick["resolved_name"], "Princess Capuchin Monkey")
+                    self.assertEqual(pushed_count, 1)
+                    self.assertTrue(any("Princess Capuchin Monkey" in s for s in auth_sent))
+
+                    # Retry preserves resolved_name and resets status/attempts
+                    bot.store.fail_price_request(enq["item_key"], "DOM timeout", max_attempts=1)
+                    self.assertEqual(bot.store.get_price_request_by_rowid(rowid)["status"], "failed")
+                    retry_i, retry_sent = _make_interaction(42)
+                    await bot._handle_price_retry_button(retry_i, rowid)  # type: ignore[arg-type]
+                    after_retry = bot.store.get_price_request_by_rowid(rowid)
+                    self.assertEqual(after_retry["status"], "pending")
+                    self.assertEqual(after_retry["attempts"], 0)
+                    self.assertEqual(after_retry["resolved_name"], "Princess Capuchin Monkey")
+                    self.assertEqual(pushed_count, 2)
+                    self.assertTrue(any("Retrying" in s for s in retry_sent))
+
+                    # Exact Name modal submit: unauthorized rejected, authorized sets custom resolved_name + pushes WS
+                    unauth_m, unauth_m_sent = _make_interaction(9999)
+                    await bot._handle_price_custom_name_submit(unauth_m, rowid, "Shadow Dragon")  # type: ignore[arg-type]
+                    self.assertTrue(any("not authorized" in s.lower() for s in unauth_m_sent))
+                    self.assertEqual(
+                        bot.store.get_price_request_by_rowid(rowid)["resolved_name"],
+                        "Princess Capuchin Monkey",
+                    )
+
+                    auth_m, auth_m_sent = _make_interaction(42)
+                    await bot._handle_price_custom_name_submit(auth_m, rowid, "Royal Capuchin Monkey")  # type: ignore[arg-type]
+                    after_custom = bot.store.get_price_request_by_rowid(rowid)
+                    self.assertEqual(after_custom["status"], "pending")
+                    self.assertEqual(after_custom["attempts"], 0)
+                    self.assertEqual(after_custom["resolved_name"], "Royal Capuchin Monkey")
+                    self.assertEqual(pushed_count, 3)
+                    self.assertTrue(any("Royal Capuchin Monkey" in s for s in auth_m_sent))
+                finally:
+                    bot.store.close()
+
+        asyncio.run(_run())
+
+    def test_lease_extension_ws_progress_and_expired_dependency_requeue(self) -> None:
+        import aiohttp
+        from bot.price_bridge import PriceBridgeServer
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                root = Path(td)
+                store = AuditStore(
+                    db_path=root / "auditor.db",
+                    audit_index_path=root / "audit-index.json",
+                    elvebredd_cache_path=root / "elvebredd-cache.json",
+                    persistent_connection=True,
+                )
+                store.initialize()
+                try:
+                    t0 = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
+                    # 1. Seed Frost Dragon (expired >24h) + fresh Wild Boar + paused job depending on both
+                    store.upsert_cached_items(
+                        [
+                            {
+                                "item": "Frost Dragon",
+                                "variant": "Normal",
+                                "potions": "FR",
+                                "shark_value": 150.0,
+                            }
+                        ],
+                        now=t0 - timedelta(hours=30),
+                    )
+                    store.upsert_cached_items(
+                        [
+                            {
+                                "item": "Wild Boar",
+                                "variant": "N",
+                                "potions": "R",
+                                "shark_value": 8.5,
+                            }
+                        ],
+                        now=t0 - timedelta(hours=1),
+                    )
+                    # Failed item must NOT be auto-requeued behind the user's back
+                    bad_req = store.enqueue_price_requests(
+                        [{"item": "Mystery Pet", "variant": "Normal", "potions": "NP"}],
+                        now=t0 - timedelta(hours=2),
+                    )[0]
+                    store.fail_price_request(bad_req["item_key"], "Ambiguous", max_attempts=1, now=t0 - timedelta(hours=2))
+
+                    jid = store.enqueue_job(
+                        channel_id="777888",
+                        url=SAMPLE_URL,
+                        source_trigger="slash_audit",
+                        requested_by=42,
+                    )
+                    store.mark_job_price_pending(
+                        jid,
+                        ["wild_boar|N|R", bad_req["item_key"]],
+                        "waiting",
+                    )
+
+                    requeued_deps = store.requeue_expired_price_pending_dependencies(
+                        ttl_hours=24,
+                        stable_ttl_hours=72,
+                        now=t0,
+                    )
+                    requeued_keys = {d["item_key"] for d in requeued_deps}
+                    self.assertIn("frost_dragon|Normal|FR", requeued_keys)
+                    self.assertNotIn("wild_boar|N|R", requeued_keys)
+                    self.assertNotIn(bad_req["item_key"], requeued_keys)
+
+                    # 2. Lease extension keeps a claimed request alive past lease_seconds
+                    old_claim_time = t0 - timedelta(seconds=120)
+                    claimed = store.claim_pending_price_requests(
+                        client_id="ff-v22",
+                        limit=5,
+                        lease_seconds=90,
+                        now=old_claim_time,
+                    )
+                    self.assertEqual(len(claimed), 1)
+                    frost_key = claimed[0]["item_key"]
+
+                    extended = store.extend_price_request_leases([frost_key], client_id="ff-v22", now=t0)
+                    self.assertEqual(extended, 1)
+                    # Because lease was refreshed at t0, claiming at t0+30s with 90s lease returns []
+                    reclaimed = store.claim_pending_price_requests(
+                        client_id="other",
+                        limit=5,
+                        lease_seconds=90,
+                        now=t0 + timedelta(seconds=30),
+                    )
+                    self.assertEqual(reclaimed, [])
+
+                    # 3. Live WS `progress` message extends `claimed_at`
+                    bridge = PriceBridgeServer(store=store, host="127.0.0.1", port=0, token="prog-tok")
+                    await bridge.start()
+                    try:
+                        ws_url = f"ws://127.0.0.1:{bridge.bound_port}/api/ws?token=prog-tok&client_id=ff-v22"
+                        async with aiohttp.ClientSession() as session:
+                            async with session.ws_connect(ws_url) as ws:
+                                hello = await ws.receive_json(timeout=2.0)
+                                self.assertEqual(hello["type"], "hello")
+                                # Drain any connect-time lease-reclaim jobs push
+                                first_msg = await ws.receive_json(timeout=2.0)
+                                self.assertEqual(first_msg["type"], "jobs")
+                                # Force claimed_at back to an old timestamp while connected, then send progress
+                                old_iso = audit_tools.utc_now_iso(t0 - timedelta(hours=1))
+                                with store._connect() as conn:
+                                    conn.execute(
+                                        "UPDATE price_requests SET claimed_at = ? WHERE item_key = ?",
+                                        (old_iso, frost_key),
+                                    )
+                                await ws.send_json(
+                                    {
+                                        "type": "progress",
+                                        "client_id": "ff-v22",
+                                        "item_keys": [frost_key],
+                                    }
+                                )
+                                # Roundtrip ping ensures server processed `progress` before checking SQLite
+                                await ws.send_json({"type": "ping"})
+                                pong = await ws.receive_json(timeout=2.0)
+                                self.assertEqual(pong["type"], "pong")
+                        refreshed = store.get_price_request(frost_key)
+                        self.assertIsNotNone(refreshed)
+                        self.assertGreater(str(refreshed["claimed_at"]), old_iso)
+                    finally:
+                        await bridge.stop()
+                finally:
+                    store.close()
+
+        asyncio.run(_run())
+
+    def test_bulk_catalog_sync_endpoint_and_auto_resume(self) -> None:
+        import aiohttp
+        from bot.price_bridge import PriceBridgeServer
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                cache_json = tmp_path / "elvebredd-cache.json"
+                store = AuditStore(
+                    tmp_path / "auditor.db",
+                    tmp_path / "audit-index.json",
+                    cache_json,
+                )
+                store.initialize()
+                updated_events: list[tuple[int, int]] = []
+
+                async def _on_updated(resolved, requeued):
+                    updated_events.append((len(resolved), len(requeued)))
+
+                bridge = PriceBridgeServer(
+                    store=store,
+                    host="127.0.0.1",
+                    port=0,
+                    token="cat-tok",
+                    on_prices_updated=_on_updated,
+                )
+                await bridge.start()
+                try:
+                    # Enqueue a pending price request + paused audit job waiting on it + Frost baseline
+                    store.enqueue_price_requests(
+                        [
+                            {"item": "Shadow Dragon", "variant": "Normal", "potions": "FR"},
+                            {"item": "Frost Dragon", "variant": "Normal", "potions": "FR"},
+                        ]
+                    )
+                    jid = store.enqueue_job(
+                        channel_id="ch-cat-1",
+                        url="https://tickettool.xyz/transcript/v1/1/2/cat",
+                        source_trigger="test",
+                    )
+                    store.mark_job_price_pending(
+                        jid,
+                        missing_item_keys=["shadow_dragon|Normal|FR", "frost_dragon|Normal|FR"],
+                        reason="waiting for catalog sync",
+                    )
+
+                    base_url = f"http://127.0.0.1:{bridge.bound_port}"
+                    payload = {
+                        "client_id": "ff-v23",
+                        "extension_version": "2.3.0",
+                        "version": "729",
+                        "key": "v1.729.d9069aa06f2cd593",
+                        "count": 3,
+                        "items": [
+                            {
+                                "n": "Shadow Dragon",
+                                "t": "pets",
+                                "fr": True,
+                                "v": {
+                                    "r_np": 868,
+                                    "r_r": 700,
+                                    "r_f": 697,
+                                    "r_fr": 694,
+                                    "n_np": 1984,
+                                    "n_r": 1518,
+                                    "n_f": 1468,
+                                    "n_fr": 1368,
+                                    "m_np": 5312,
+                                    "m_r": 3720,
+                                    "m_f": 3620,
+                                    "m_fr": 3320,
+                                },
+                            },
+                            {
+                                "name": "Frost Dragon",
+                                "type": "pets",
+                                "fly&ride?": True,
+                                "rvalue": 335,
+                                "rvalue - nopotion": 347,
+                                "rvalue - ride": 335,
+                                "rvalue - fly": 335,
+                                "rvalue - fly&ride": 335,
+                                "nvalue - fly&ride": 567,
+                                "mvalue - nopotion": 2751,
+                            },
+                            {
+                                "n": "Ride A Pet Potion Forever",
+                                "t": "food",
+                                "fr": False,
+                                "v": {"r_np": 1.15, "n_fr": 0},
+                            },
+                        ],
+                    }
+
+                    async with aiohttp.ClientSession() as session:
+                        # Unauthorized request rejected
+                        async with session.post(f"{base_url}/api/catalog/sync", json=payload) as r:
+                            self.assertEqual(r.status, 401)
+
+                        headers = {"Authorization": "Bearer cat-tok"}
+                        async with session.post(
+                            f"{base_url}/api/catalog/sync", json=payload, headers=headers
+                        ) as r:
+                            self.assertEqual(r.status, 200)
+                            body = await r.json()
+                            self.assertTrue(body["ok"])
+                            self.assertEqual(body["version"], "729")
+                            self.assertEqual(body["items_received"], 3)
+                            # 12 (Shadow) + 6 (Frost) + 1 (Potion; n_fr=0 skipped) = 19
+                            self.assertEqual(body["entries_upserted"], 19)
+                            self.assertEqual(body["resolved_requests"], 2)
+                            self.assertEqual(body["requeued_jobs"], 1)
+
+                        async with session.get(f"{base_url}/api/status", headers=headers) as r:
+                            st = await r.json()
+                            self.assertEqual(st["catalog_version"], "729")
+                            self.assertEqual(st["catalog_key"], "v1.729.d9069aa06f2cd593")
+                            self.assertEqual(st["catalog_count"], 3)
+
+                        ws_url = f"ws://127.0.0.1:{bridge.bound_port}/api/ws?token=cat-tok&client_id=ff-v23"
+                        async with session.ws_connect(ws_url) as ws:
+                            hello = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(hello["catalog_version"], "729")
+                            await ws.send_json({"type": "ping"})
+                            pong = await ws.receive_json(timeout=2.0)
+                            self.assertEqual(pong["catalog_version"], "729")
+
+                    # Verify exact cached Shark values and paused job resumed
+                    shadow_fr = store.get_cached_item("Shadow Dragon", "Normal", "FR")
+                    self.assertEqual(shadow_fr["status"], "HIT")
+                    self.assertEqual(shadow_fr["entry"]["shark_value"], 694.0)
+                    shadow_mnp = store.get_cached_item("Shadow Dragon", "M", "NP")
+                    self.assertEqual(shadow_mnp["entry"]["shark_value"], 5312.0)
+                    pot_nfr = store.get_cached_item("Ride A Pet Potion Forever", "N", "FR")
+                    self.assertEqual(pot_nfr["status"], "MISS")
+                    self.assertEqual(store.count_jobs_by_status().get("pending"), 1)
+                    self.assertEqual(updated_events, [(2, 1)])
+                    # Bulk sync should not bloat compact Stage 1 elvebredd-cache.json
+                    self.assertFalse(cache_json.exists())
+                finally:
+                    await bridge.stop()
+                    store.close()
+
+        asyncio.run(_run())
+
+    def test_catalog_verified_freshness_and_local_fuzzy_lookup(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = AuditStore(
+                tmp_path / "auditor.db",
+                tmp_path / "audit-index.json",
+                tmp_path / "elvebredd-cache.json",
+            )
+            store.initialize()
+            try:
+                t0 = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+                # Build a synthetic 520-item synced catalog including Frost Dragon & Princess Capuchin Monkey
+                items = [
+                    {
+                        "n": "Frost Dragon",
+                        "t": "pets",
+                        "fr": True,
+                        "v": {"r_np": 347, "r_fr": 335},
+                    },
+                    {
+                        "n": "Princess Capuchin Monkey",
+                        "t": "pets",
+                        "fr": True,
+                        "v": {"r_np": 1.2, "n_r": 6.5},
+                    },
+                ]
+                for idx in range(518):
+                    items.append(
+                        {
+                            "n": f"Filler Pet {idx}",
+                            "t": "pets",
+                            "fr": True,
+                            "v": {"r_np": 0.5, "n_r": 2.0},
+                        }
+                    )
+                store.bulk_upsert_catalog(
+                    items,
+                    version="729",
+                    catalog_key="v1.729.abc",
+                    count=len(items),
+                    now=t0,
+                )
+
+                # 1. Indexed compact_name lookup works with punctuation/spaces removed
+                compact_hit = store.get_cached_item("PrincessCapuchinMonkey", "N", "R", now=t0)
+                self.assertEqual(compact_hit["status"], "HIT")
+                self.assertEqual(compact_hit["entry"]["shark_value"], 6.5)
+
+                # 2. Local fuzzy lookup resolves slight typo without waking Firefox
+                fuzzy_hit = store.lookup_cached_item_fuzzy(
+                    "Princess Cappuccino Monkey",
+                    "N",
+                    "R",
+                    now=t0,
+                )
+                self.assertEqual(fuzzy_hit["status"], "HIT")
+                self.assertEqual(fuzzy_hit["matched_name"], "Princess Capuchin Monkey")
+                self.assertEqual(fuzzy_hit["entry"]["shark_value"], 6.5)
+
+                # 3. After 26h without verification, Frost Dragon FR expires (>24h boundary TTL)
+                t_26h = t0 + timedelta(hours=26)
+                expired = store.get_cached_item("Frost Dragon", "Normal", "FR", ttl_hours=24, now=t_26h)
+                self.assertEqual(expired["status"], "EXPIRED")
+
+                # 4. Wrong version does not refresh; matching version refreshes with 0 table updates
+                self.assertFalse(store.touch_catalog_verified("728", now=t_26h))
+                self.assertTrue(store.touch_catalog_verified("729", now=t_26h))
+                fresh_again = store.get_cached_item("Frost Dragon", "Normal", "FR", ttl_hours=24, now=t_26h)
+                self.assertEqual(fresh_again["status"], "HIT")
+                self.assertEqual(fresh_again["entry"]["shark_value"], 335.0)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

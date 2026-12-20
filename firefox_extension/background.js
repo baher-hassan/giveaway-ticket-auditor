@@ -3,7 +3,10 @@ const CALCULATOR_URL_PATTERN = "https://elvebredd.com/adopt-me-calculator*";
 const WATCHDOG_ALARM = "elvebredd-ws-watchdog";
 const CLOSE_TAB_ALARM = "elvebredd-close-managed-tab";
 const CLOSE_TAB_IDLE_MINUTES = 0.75; // ~45 seconds idle before auto-closing background tab
-const EXT_VERSION = "2.1.0";
+const CATALOG_VERSION_CHECK_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+const CATALOG_VERSION_URL = "https://elvebredd.com/api/pets/get-version";
+const EXT_VERSION = "2.3.0";
+const MAX_BATCH_SIZE = 8;
 const BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
 
 const DEFAULT_SETTINGS = {
@@ -19,7 +22,24 @@ let wsConnecting = false;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
 let isLookingUp = false;
+let isSyncingCatalog = false;
+let lastServerCatalogVersion = null;
+let lastVersionCheckAt = 0;
 let managedTabId = null;
+const pendingJobQueue = [];
+
+function enqueuePendingJobs(jobs) {
+  if (!Array.isArray(jobs) || jobs.length === 0) return;
+  for (const job of jobs) {
+    if (!job || !job.item_key) continue;
+    const existingIdx = pendingJobQueue.findIndex((q) => q.item_key === job.item_key);
+    if (existingIdx >= 0) {
+      pendingJobQueue[existingIdx] = { ...pendingJobQueue[existingIdx], ...job };
+    } else {
+      pendingJobQueue.push(job);
+    }
+  }
+}
 
 // --- Storage & Badge Helpers ---
 
@@ -71,7 +91,7 @@ async function appendLog(entries) {
 
 async function updateBadge(state) {
   try {
-    if (isLookingUp) {
+    if (isLookingUp || isSyncingCatalog) {
       await browser.action.setBadgeBackgroundColor({ color: "#0284c7" });
       await browser.action.setBadgeText({ text: "..." });
       return;
@@ -171,20 +191,31 @@ async function notifyCalculatorTabs(state) {
 }
 
 async function ensureCalculatorTabForLookup() {
-  // Prefer an already-open calculator tab (never take closing ownership of user tabs!)
+  // Prefer an already-open calculator tab (never take closing ownership of user tabs,
+  // and skip crowded user tabs with >=9 offer slots filled so we don't disturb their trade!)
   const existing = await findCalculatorTabs();
   for (const tab of existing) {
     if (!tab.id) continue;
+    const isManaged = tab.id === managedTabId;
     try {
       const pong = await browser.tabs.sendMessage(tab.id, { type: "PING_CONTENT" });
       if (pong && pong.ok) {
-        return { tabId: tab.id, isManaged: tab.id === managedTabId };
+        if (!isManaged && Number(pong.offerSlotsUsed || 0) >= 9) {
+          continue;
+        }
+        return { tabId: tab.id, isManaged };
       }
     } catch (_) {
       // Tab exists but isn't ready yet — wait for it below
       const ready = await waitForContentReady(tab.id, 10000).catch(() => null);
       if (ready && ready.id) {
-        return { tabId: ready.id, isManaged: ready.id === managedTabId };
+        const pongAfter = await browser.tabs
+          .sendMessage(ready.id, { type: "PING_CONTENT" })
+          .catch(() => null);
+        if (!isManaged && pongAfter && Number(pongAfter.offerSlotsUsed || 0) >= 9) {
+          continue;
+        }
+        return { tabId: ready.id, isManaged };
       }
     }
   }
@@ -208,7 +239,7 @@ function scheduleManagedTabClose(settings) {
 }
 
 async function maybeCloseManagedTab() {
-  if (isLookingUp || managedTabId === null) return;
+  if (isLookingUp || isSyncingCatalog || managedTabId === null) return;
   const settings = await getSettings();
   if (!settings.autoCloseTab) return;
 
@@ -362,6 +393,8 @@ async function connectWebSocket({ force = false } = {}) {
         if (!msg || typeof msg !== "object") return;
 
         if (msg.type === "hello" || msg.type === "pong") {
+          const serverCatVer = msg.catalog_version ? String(msg.catalog_version) : null;
+          lastServerCatalogVersion = serverCatVer;
           const tabs = await findCalculatorTabs().catch(() => []);
           await saveRuntimeState({
             configured: true,
@@ -370,8 +403,17 @@ async function connectWebSocket({ force = false } = {}) {
             paused: (await getSettings()).paused,
             pendingCount: Number(msg.pending_count || 0),
             pricePendingJobs: Number(msg.price_pending_jobs || 0),
+            catalogVersion: serverCatVer,
+            catalogKey: msg.catalog_key || null,
+            catalogCount: msg.catalog_count !== undefined ? msg.catalog_count : null,
             error: null
           });
+          if (msg.type === "hello") {
+            const cur = await getSettings();
+            if (!cur.paused) {
+              syncCatalogToServer({ force: false }).catch(() => {});
+            }
+          }
         } else if (msg.type === "jobs" && Array.isArray(msg.jobs) && msg.jobs.length > 0) {
           await handlePushedJobs(msg.jobs);
         } else if (msg.type === "ack") {
@@ -424,35 +466,43 @@ async function connectWebSocket({ force = false } = {}) {
 // --- Job Execution ---
 
 async function handlePushedJobs(jobs) {
+  enqueuePendingJobs(jobs);
   const settings = await getSettings();
-  if (settings.paused || isLookingUp || jobs.length === 0) return;
+  if (settings.paused || isLookingUp || pendingJobQueue.length === 0) return;
 
   isLookingUp = true;
   await browser.alarms.clear(CLOSE_TAB_ALARM).catch(() => {});
   await updateBadge(await getRuntimeState());
 
   try {
-    const { tabId } = await ensureCalculatorTabForLookup();
-    await saveRuntimeState({ tabOpen: true });
+    while (pendingJobQueue.length > 0) {
+      const curSettings = await getSettings();
+      if (curSettings.paused) break;
 
-    const tabResp = await browser.tabs.sendMessage(tabId, {
-      type: "RUN_LOOKUPS",
-      jobs
-    });
-    const results = tabResp && Array.isArray(tabResp.results) ? tabResp.results : [];
-    if (results.length > 0) {
-      const sentOverWs = sendWsJson({
-        type: "results",
-        client_id: settings.clientId,
-        results
+      const batch = pendingJobQueue.splice(0, MAX_BATCH_SIZE);
+      const { tabId, isManaged } = await ensureCalculatorTabForLookup();
+      await saveRuntimeState({ tabOpen: true });
+
+      const tabResp = await browser.tabs.sendMessage(tabId, {
+        type: "RUN_LOOKUPS",
+        jobs: batch,
+        isManagedTab: isManaged
       });
-      if (!sentOverWs) {
-        await apiFetch(settings, "/api/jobs/result", {
-          method: "POST",
-          body: { client_id: settings.clientId, results }
+      const results = tabResp && Array.isArray(tabResp.results) ? tabResp.results : [];
+      if (results.length > 0) {
+        const sentOverWs = sendWsJson({
+          type: "results",
+          client_id: curSettings.clientId,
+          results
         });
+        if (!sentOverWs) {
+          await apiFetch(curSettings, "/api/jobs/result", {
+            method: "POST",
+            body: { client_id: curSettings.clientId, results }
+          });
+        }
+        await appendLog(results);
       }
-      await appendLog(results);
     }
   } catch (err) {
     console.warn("[Elvebredd Firefox Bridge] Lookup error:", err);
@@ -471,6 +521,9 @@ async function checkNowAndClaim() {
   await connectWebSocket({ force: !(ws && ws.readyState === WebSocket.OPEN) });
   try {
     const statusResp = await apiFetch(settings, "/api/status");
+    if (statusResp.catalog_version) {
+      lastServerCatalogVersion = String(statusResp.catalog_version);
+    }
     const tabs = await findCalculatorTabs().catch(() => []);
     const st = await saveRuntimeState({
       configured: true,
@@ -479,6 +532,9 @@ async function checkNowAndClaim() {
       paused: settings.paused,
       pendingCount: Number(statusResp.pending_price_count || 0),
       pricePendingJobs: Number(statusResp.price_pending_jobs || 0),
+      catalogVersion: statusResp.catalog_version || null,
+      catalogKey: statusResp.catalog_key || null,
+      catalogCount: statusResp.catalog_count !== undefined ? statusResp.catalog_count : null,
       error: null
     });
     if (!settings.paused && st.pendingCount > 0 && !isLookingUp) {
@@ -503,6 +559,171 @@ async function checkNowAndClaim() {
       connected: false,
       error: msg
     });
+  }
+}
+
+// --- IndexedDB Bulk Catalog Sync ---
+
+async function fetchLiveCatalogVersion(timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(CATALOG_VERSION_URL, {
+      method: "GET",
+      cache: "no-store",
+      signal: controller.signal
+    });
+    if (!resp.ok) return null;
+    const text = (await resp.text()).trim();
+    return /^\d+$/.test(text) ? text : null;
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function syncCatalogToServer({ force = false, tabId = null, knownVersion = null } = {}) {
+  const settings = await getSettings();
+  if (!settings.endpointUrl || !settings.token) {
+    return { ok: false, error: "Set bridge URL & token in popup first." };
+  }
+  if (!force && settings.paused) {
+    return { ok: true, skipped: true, reason: "paused" };
+  }
+  if (isSyncingCatalog) {
+    return { ok: false, error: "Catalog sync is already running." };
+  }
+  if (isLookingUp) {
+    return { ok: false, error: "A lookup batch is currently running." };
+  }
+
+  // Fast 3-byte version check before touching any tab
+  const liveVersion = knownVersion ? String(knownVersion) : await fetchLiveCatalogVersion();
+  if (!force) {
+    lastVersionCheckAt = Date.now();
+    if (liveVersion && lastServerCatalogVersion && liveVersion === String(lastServerCatalogVersion)) {
+      sendWsJson({
+        type: "catalog_verified",
+        client_id: settings.clientId,
+        version: liveVersion
+      });
+      return { ok: true, skipped: true, version: liveVersion };
+    }
+    if (!liveVersion && !knownVersion && lastServerCatalogVersion) {
+      return { ok: true, skipped: true, reason: "version_check_failed" };
+    }
+  }
+
+  isSyncingCatalog = true;
+  await browser.alarms.clear(CLOSE_TAB_ALARM).catch(() => {});
+  await updateBadge(await getRuntimeState());
+
+  try {
+    let targetTabId = tabId;
+    let targetIsManaged = Boolean(targetTabId && targetTabId === managedTabId);
+    if (!targetTabId) {
+      const target = await ensureCalculatorTabForLookup();
+      targetTabId = target.tabId;
+      targetIsManaged = target.isManaged;
+      await saveRuntimeState({ tabOpen: true });
+    }
+
+    const readFromTab = async (tid) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const resp = await browser.tabs
+          .sendMessage(tid, { type: "GET_CATALOG" })
+          .catch(() => null);
+        if (resp && resp.ok && Array.isArray(resp.items) && resp.items.length > 0) {
+          return resp;
+        }
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+      }
+      return null;
+    };
+
+    let catalogResp = await readFromTab(targetTabId);
+
+    // If an already-open tab still holds an older IndexedDB version than liveVersion,
+    // refresh a managed tab or open a silent fresh tab (never reload a user's active tab!)
+    if (
+      liveVersion &&
+      catalogResp &&
+      catalogResp.version &&
+      String(catalogResp.version) !== String(liveVersion)
+    ) {
+      if (targetIsManaged) {
+        await browser.tabs.reload(targetTabId).catch(() => {});
+        await waitForContentReady(targetTabId, 20000);
+        const refreshed = await readFromTab(targetTabId);
+        if (refreshed) catalogResp = refreshed;
+      } else {
+        const created = await browser.tabs.create({ url: CALCULATOR_URL, active: false });
+        managedTabId = created.id;
+        await waitForContentReady(managedTabId, 20000);
+        const fresh = await readFromTab(managedTabId);
+        if (fresh) catalogResp = fresh;
+      }
+    }
+
+    if (!catalogResp || !catalogResp.ok || !Array.isArray(catalogResp.items) || catalogResp.items.length === 0) {
+      return {
+        ok: false,
+        error: (catalogResp && catalogResp.error) || "Could not read Elvebredd IndexedDB catalog."
+      };
+    }
+
+    const syncResp = await apiFetch(settings, "/api/catalog/sync", {
+      method: "POST",
+      timeoutMs: 30000,
+      body: {
+        client_id: settings.clientId,
+        extension_version: EXT_VERSION,
+        version: catalogResp.version,
+        key: catalogResp.key,
+        count: catalogResp.count,
+        items: catalogResp.items
+      }
+    });
+
+    const syncedVersion = syncResp.version ? String(syncResp.version) : catalogResp.version;
+    lastServerCatalogVersion = syncedVersion;
+    lastVersionCheckAt = Date.now();
+
+    await saveRuntimeState({
+      connected: true,
+      catalogVersion: syncedVersion,
+      catalogKey: syncResp.catalog_key || catalogResp.key || null,
+      catalogCount: syncResp.items_received || catalogResp.items.length,
+      catalogEntries: syncResp.entries_upserted || 0,
+      catalogSyncedAt: syncResp.synced_at || new Date().toISOString(),
+      error: null
+    });
+    await appendLog([
+      {
+        isCatalogSync: true,
+        item: "Full Catalog Sync",
+        variant: syncedVersion ? `v${syncedVersion}` : "all",
+        potions: `${syncResp.items_received || catalogResp.items.length} items`,
+        entries_upserted: syncResp.entries_upserted || 0,
+        status: "ok"
+      }
+    ]);
+    return { ok: true, ...syncResp };
+  } catch (err) {
+    const msg =
+      err && err.status === 401
+        ? "Invalid token (401)"
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    return { ok: false, error: msg };
+  } finally {
+    isSyncingCatalog = false;
+    await updateBadge(await getRuntimeState());
+    scheduleManagedTabClose(await getSettings());
   }
 }
 
@@ -572,6 +793,9 @@ browser.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === WATCHDOG_ALARM) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       sendWsJson({ type: "ping" });
+      if (Date.now() - lastVersionCheckAt >= CATALOG_VERSION_CHECK_INTERVAL_MS) {
+        syncCatalogToServer({ force: false }).catch(() => {});
+      }
     } else {
       await connectWebSocket({ force: false });
     }
@@ -589,7 +813,7 @@ browser.tabs.onRemoved.addListener(async (tabId) => {
   sendWsState();
 });
 
-browser.runtime.onMessage.addListener((msg) => {
+browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg !== "object") return undefined;
 
   if (msg.type === "GET_STATE") {
@@ -603,8 +827,27 @@ browser.runtime.onMessage.addListener((msg) => {
       await browser.storage.local.set({ paused: nextPaused });
       const st = await saveRuntimeState({ paused: nextPaused });
       await sendWsState();
+      if (!nextPaused && pendingJobQueue.length > 0) {
+        handlePushedJobs([]);
+      }
       return { ok: true, paused: nextPaused, state: st };
     })();
+  }
+
+  if (msg.type === "LOOKUP_PROGRESS") {
+    const itemKeys = Array.isArray(msg.item_keys) ? msg.item_keys.filter(Boolean) : [];
+    if (itemKeys.length > 0) {
+      getSettings()
+        .then((s) =>
+          sendWsJson({
+            type: "progress",
+            client_id: s.clientId,
+            item_keys: itemKeys
+          })
+        )
+        .catch(() => {});
+    }
+    return Promise.resolve({ ok: true });
   }
 
   if (msg.type === "SAVE_SETTINGS") {
@@ -644,6 +887,19 @@ browser.runtime.onMessage.addListener((msg) => {
 
   if (msg.type === "RUN_SELF_TEST") {
     return runSelfTestLookup();
+  }
+
+  if (msg.type === "SYNC_CATALOG") {
+    return syncCatalogToServer({ force: true });
+  }
+
+  if (msg.type === "CATALOG_AVAILABLE") {
+    const ver = msg.version ? String(msg.version) : null;
+    if (ver && ws && ws.readyState === WebSocket.OPEN && ver !== lastServerCatalogVersion) {
+      const senderTabId = sender && sender.tab && sender.tab.id ? sender.tab.id : null;
+      syncCatalogToServer({ force: false, tabId: senderTabId, knownVersion: ver }).catch(() => {});
+    }
+    return Promise.resolve({ ok: true });
   }
 
   return undefined;

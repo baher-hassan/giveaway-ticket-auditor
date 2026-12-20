@@ -256,9 +256,14 @@
           bestIdx = idx;
         }
       }
-      if (bestIdx >= 0 && bestSim >= 0.72) {
-        matchedQ += bestSim;
-        usedC.add(bestIdx);
+      if (bestIdx >= 0) {
+        const ct = cToks[bestIdx];
+        const minLen = Math.min(qt.length, ct.length);
+        const minSim = minLen >= 6 && qt[0] === ct[0] ? 0.68 : 0.72;
+        if (bestSim >= minSim) {
+          matchedQ += bestSim;
+          usedC.add(bestIdx);
+        }
       }
     }
 
@@ -274,11 +279,9 @@
   }
 
   function buildSearchQueries(job, maxQueries = 6) {
-    if (job && job.exact_target && String(job.exact_target).trim()) {
-      return [String(job.exact_target).trim()];
-    }
-    const rawName = String((job && job.item) || "").trim();
-    const hints = Array.isArray(job && job.search_hints) ? job.search_hints : [];
+    const exactTarget = job && job.exact_target ? String(job.exact_target).trim() : "";
+    const rawName = exactTarget || String((job && job.item) || "").trim();
+    const hints = exactTarget ? [] : (Array.isArray(job && job.search_hints) ? job.search_hints : []);
     const queries = [];
     const seen = new Set();
     const push = (q) => {
@@ -291,8 +294,10 @@
       }
     };
 
-    const alias = resolveAlias(rawName);
-    if (alias) push(alias);
+    if (!exactTarget) {
+      const alias = resolveAlias(rawName);
+      if (alias) push(alias);
+    }
     push(rawName);
     for (const h of hints) {
       if (typeof h === "string") push(h);
@@ -316,6 +321,38 @@
     }
 
     return queries.slice(0, Math.max(1, maxQueries));
+  }
+
+  function buildFallbackPrefixQueries(rawName, alreadyTried = new Set(), maxQueries = 4) {
+    const rawTokens = tokenize(rawName);
+    const content = rawTokens.filter((t) => t && !STOPWORDS.has(t) && t.length >= 4);
+    if (!content.length) return [];
+
+    const topTokens = Array.from(new Set(content))
+      .sort((a, b) => b.length - a.length || content.indexOf(a) - content.indexOf(b))
+      .slice(0, 2);
+
+    const seen = new Set();
+    for (const q of alreadyTried || []) {
+      const k = String(q || "").trim().toLowerCase();
+      if (k) seen.add(k);
+    }
+
+    const probes = [];
+    const push = (q) => {
+      const cleaned = String(q || "").trim().toLowerCase();
+      if (cleaned.length < 3 || seen.has(cleaned)) return;
+      seen.add(cleaned);
+      probes.push(cleaned);
+    };
+
+    for (const tok of topTokens) {
+      if (tok.length >= 5) push(tok.slice(0, 4));
+      if (tok.length >= 4) push(tok.slice(0, 3));
+      if (tok.length >= 6) push(tok.slice(-4));
+    }
+
+    return probes.slice(0, Math.max(1, maxQueries));
   }
 
   function scoreSingleCandidate(query, candidateName, dataType = "", searchHints = []) {
@@ -402,6 +439,10 @@
       return { mode: "exact", winner: top, candidates: ranked.slice(0, topK) };
     }
 
+    if (exactTarget) {
+      return { mode: "no_match", winner: null, candidates: ranked.slice(0, topK) };
+    }
+
     const qTokens = tokenize(effectiveQuery).filter((t) => !STOPWORDS.has(t));
     const isSpecific = qTokens.length >= 2 || (qTokens.length === 1 && qTokens[0].length >= 6);
     if (isSpecific && top.score >= 0.86 && (ranked.length === 1 || margin >= 0.12)) {
@@ -427,11 +468,17 @@
   }
 
   function setInputValue(input, value) {
+    const nextVal = String(value ?? "");
+    const prevVal = input.value;
     const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
     if (proto && typeof proto.set === "function") {
-      proto.set.call(input, value);
+      proto.set.call(input, nextVal);
     } else {
-      input.value = value;
+      input.value = nextVal;
+    }
+    const tracker = input._valueTracker;
+    if (tracker && typeof tracker.setValue === "function") {
+      tracker.setValue(prevVal);
     }
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.dispatchEvent(new Event("change", { bubbles: true }));
@@ -509,19 +556,77 @@
     if (!input) {
       throw new Error("Add Pets picker modal did not open.");
     }
+    await waitForDom(() => document.querySelector('div[role="grid"]'), 2500);
+    await selectCategoryTab("All");
     return input;
+  }
+
+  async function selectCategoryTab(tabName) {
+    try {
+      const targetLabel = String(tabName || "").trim();
+      if (!targetLabel) return false;
+      const modalInput = findSearchInput();
+      const scope = (modalInput && modalInput.closest('[role="dialog"]')) || document;
+      const tabBtn = Array.from(scope.querySelectorAll('button, [role="button"]')).find(
+        (b) => isVisible(b) && (b.textContent || "").trim() === targetLabel
+      );
+      if (!tabBtn) return false;
+      const pressed = tabBtn.getAttribute("aria-pressed");
+      const selected = tabBtn.getAttribute("data-selected");
+      const alreadyActive = pressed === "true" || selected === "true";
+      if (!alreadyActive) {
+        tabBtn.click();
+        await sleep(120);
+        return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function dispatchClickSequence(el) {
+    if (!el) return;
+    try {
+      const rect = el.getBoundingClientRect();
+      const opts = {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2
+      };
+      if (typeof PointerEvent === "function") {
+        el.dispatchEvent(new PointerEvent("pointerdown", opts));
+      }
+      el.dispatchEvent(new MouseEvent("mousedown", opts));
+      if (typeof PointerEvent === "function") {
+        el.dispatchEvent(new PointerEvent("pointerup", opts));
+      }
+      el.dispatchEvent(new MouseEvent("mouseup", opts));
+      el.click();
+    } catch (_) {
+      try {
+        el.click();
+      } catch (__) {}
+    }
   }
 
   async function closePetsModal() {
     if (!findSearchInput()) return;
-    const closeIcon = document.querySelector('[aria-label="Close PetsMenu"]');
+    const closeIcon =
+      document.querySelector("#inventoryClose") ||
+      document.querySelector('[aria-label="Close PetsMenu"]');
     if (closeIcon) {
-      const clickable = closeIcon.parentElement || closeIcon;
+      const clickable = closeIcon.id === "inventoryClose" ? closeIcon : (closeIcon.parentElement || closeIcon);
       clickable.click();
-      const closed = await waitForDom(() => !findSearchInput(), 2000);
+      const closed = await waitForDom(() => !findSearchInput(), 1200);
       if (closed) return;
-      closeIcon.click();
-      await waitForDom(() => !findSearchInput(), 1500);
+      dispatchClickSequence(clickable);
+      const closedSeq = await waitForDom(() => !findSearchInput(), 1200);
+      if (closedSeq) return;
+      dispatchClickSequence(closeIcon);
+      await waitForDom(() => !findSearchInput(), 1000);
     }
   }
 
@@ -597,33 +702,156 @@
     );
   }
 
-  async function searchAndReadTiles(searchInput, queryText, gridRoot) {
-    const prevKey = tileSnapshotKey(readVisibleTiles());
-    setInputValue(searchInput, "");
-    setInputValue(searchInput, queryText);
+  async function collectGridTiles(gridRoot, { maxPages = 4, exactTarget = null } = {}) {
+    const initial = readVisibleTiles();
+    if (exactTarget && findExactTileElement(exactTarget)) {
+      return initial;
+    }
+    const rowCount = Number(
+      (gridRoot && gridRoot.getAttribute && gridRoot.getAttribute("aria-rowcount")) || "0"
+    );
+    const canScroll =
+      gridRoot &&
+      gridRoot !== document.body &&
+      typeof gridRoot.scrollHeight === "number" &&
+      gridRoot.scrollHeight > gridRoot.clientHeight + 20;
+    if ((rowCount > 0 && rowCount <= 7) || !canScroll) {
+      return initial;
+    }
 
+    const seen = new Map();
+    for (const t of initial) {
+      seen.set(`${t.alt.toLowerCase()}|${t.dataType}`, { alt: t.alt, dataType: t.dataType });
+    }
+    const origScrollTop = gridRoot.scrollTop;
+    try {
+      for (let page = 0; page < maxPages; page++) {
+        if (exactTarget && findExactTileElement(exactTarget)) break;
+        const step = Math.max(200, Math.floor(gridRoot.clientHeight * 0.85));
+        const maxTop = Math.max(0, gridRoot.scrollHeight - gridRoot.clientHeight);
+        const nextTop = Math.min(maxTop, gridRoot.scrollTop + step);
+        if (nextTop <= gridRoot.scrollTop + 4) break;
+        const prevKey = tileSnapshotKey(readVisibleTiles());
+        gridRoot.scrollTop = nextTop;
+        await waitForDom(() => tileSnapshotKey(readVisibleTiles()) !== prevKey, 350, gridRoot);
+        const pageTiles = readVisibleTiles();
+        for (const t of pageTiles) {
+          seen.set(`${t.alt.toLowerCase()}|${t.dataType}`, { alt: t.alt, dataType: t.dataType });
+        }
+        if (exactTarget && findExactTileElement(exactTarget)) break;
+      }
+    } finally {
+      try {
+        gridRoot.scrollTop = origScrollTop;
+      } catch (_) {}
+    }
+    return Array.from(seen.values());
+  }
+
+  async function scrollFindExactTile(gridRoot, altName, preferredDataType = "", maxPages = 6) {
+    let found = findExactTileElement(altName, preferredDataType);
+    if (found) return found;
+    const canScroll =
+      gridRoot &&
+      gridRoot !== document.body &&
+      typeof gridRoot.scrollHeight === "number" &&
+      gridRoot.scrollHeight > gridRoot.clientHeight + 20;
+    if (!canScroll) return null;
+
+    gridRoot.scrollTop = 0;
+    await sleep(100);
+    found = findExactTileElement(altName, preferredDataType);
+    if (found) return found;
+
+    for (let page = 0; page < maxPages; page++) {
+      const step = Math.max(200, Math.floor(gridRoot.clientHeight * 0.85));
+      const maxTop = Math.max(0, gridRoot.scrollHeight - gridRoot.clientHeight);
+      const nextTop = Math.min(maxTop, gridRoot.scrollTop + step);
+      if (nextTop <= gridRoot.scrollTop + 4) break;
+      const prevKey = tileSnapshotKey(readVisibleTiles());
+      gridRoot.scrollTop = nextTop;
+      await waitForDom(() => tileSnapshotKey(readVisibleTiles()) !== prevKey, 350, gridRoot);
+      found = findExactTileElement(altName, preferredDataType);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  async function searchAndReadTiles(searchInput, queryText, gridRoot, exactTarget = null) {
+    const desired = String(queryText || "").trim();
+    if (exactTarget && findExactTileElement(exactTarget)) {
+      return readVisibleTiles();
+    }
+
+    const currentInput = String(searchInput.value || "").trim();
+    if (currentInput.toLowerCase() === desired.toLowerCase()) {
+      await sleep(140);
+      const existing = readVisibleTiles();
+      if (existing.length > 0 || !exactTarget) {
+        return collectGridTiles(gridRoot, { maxPages: 4, exactTarget });
+      }
+    }
+
+    const prevKey = tileSnapshotKey(readVisibleTiles());
+    // Write queryText directly without an intermediate "" clear so Elvebredd never flashes
+    // the full unfiltered catalog and trips waitForDom prematurely.
+    setInputValue(searchInput, desired);
+
+    const waitTimeout = prevKey === "" ? 650 : 1300;
     await waitForDom(
       () => {
+        if (exactTarget && findExactTileElement(exactTarget)) return true;
         const cur = readVisibleTiles();
         const curKey = tileSnapshotKey(cur);
         if (curKey !== prevKey) return true;
         return false;
       },
-      950,
+      waitTimeout,
       gridRoot
     );
-    await sleep(140);
-    return readVisibleTiles();
+
+    // Debounce-aware settle: fast-path empty results to avoid throttled background-tab waits
+    const initialAfter = readVisibleTiles();
+    if (initialAfter.length === 0) {
+      await sleep(180);
+    } else {
+      let settledKey = tileSnapshotKey(initialAfter);
+      for (let round = 0; round < 3; round++) {
+        if (exactTarget && findExactTileElement(exactTarget)) break;
+        await sleep(240);
+        const nextKey = tileSnapshotKey(readVisibleTiles());
+        if (nextKey === settledKey) break;
+        settledKey = nextKey;
+      }
+    }
+    return collectGridTiles(gridRoot, { maxPages: 4, exactTarget });
   }
 
   // --- Single-Modal Batched Lookup Runner ---
 
-  async function runChunkInOneModal(jobs, { ignorePause = false } = {}) {
+  async function clearOfferButtonsOnManagedTab() {
+    const existing = getOfferButtons();
+    if (!existing.length) return;
+    for (let idx = existing.length - 1; idx >= 0; idx--) {
+      const btn = existing[idx];
+      if (btn && btn.isConnected) {
+        try {
+          btn.click();
+        } catch (_) {}
+      }
+    }
+    await waitForDom(() => getOfferButtons().length === 0, 1800);
+  }
+
+  async function runChunkInOneModal(jobs, { ignorePause = false, isManagedTab = false } = {}) {
     const results = [];
     const addedButtons = [];
 
     try {
       await ensureSharkMode();
+      if (isManagedTab) {
+        await clearOfferButtonsOnManagedTab();
+      }
       const searchInput = await openPetsModal();
 
       for (let i = 0; i < jobs.length; i++) {
@@ -638,26 +866,113 @@
           "busy"
         );
 
+        let switchedToPetsTab = false;
         try {
           const beforeButtons = new Set(getOfferButtons());
           const beforeTotal = readYourOfferValue();
 
           await applyModifiers(job.variant, job.potions);
 
-          const gridRoot = document.querySelector('div[role="grid"]') || document.body;
+          const gridRoot =
+            (await waitForDom(() => document.querySelector('div[role="grid"]'), 2500)) ||
+            document.body;
           const collected = [];
           let decision = { mode: "no_match", winner: null, candidates: [] };
           let lastQuery = "";
 
-          for (const q of queries) {
-            const visible = await searchAndReadTiles(searchInput, q, gridRoot);
-            lastQuery = q;
-            for (const t of visible) {
-              collected.push({ alt: t.alt, dataType: t.dataType, queryUsed: q });
+          // If exactTarget is already visible in the grid (e.g. persisted from previous pass), use it immediately
+          if (exactTarget) {
+            const alreadyVisible = findExactTileElement(exactTarget);
+            if (alreadyVisible) {
+              collected.push({
+                alt: alreadyVisible.alt,
+                dataType: alreadyVisible.dataType,
+                queryUsed: String(searchInput.value || "").trim()
+              });
+              decision = evaluateCandidates(job.item, collected, searchHints, exactTarget, 12);
             }
-            decision = evaluateCandidates(job.item, collected, searchHints, exactTarget, 12);
-            if ((decision.mode === "exact" || decision.mode === "high_fuzzy") && decision.winner) {
-              break;
+          }
+
+          if (!decision.winner) {
+            for (const q of queries) {
+              const visible = await searchAndReadTiles(searchInput, q, gridRoot, exactTarget);
+              lastQuery = q;
+              for (const t of visible) {
+                collected.push({ alt: t.alt, dataType: t.dataType, queryUsed: q });
+              }
+              decision = evaluateCandidates(job.item, collected, searchHints, exactTarget, 12);
+              if ((decision.mode === "exact" || decision.mode === "high_fuzzy") && decision.winner) {
+                break;
+              }
+              const rowCount = Number(
+                (gridRoot && gridRoot.getAttribute && gridRoot.getAttribute("aria-rowcount")) || "0"
+              );
+              if (
+                !decision.winner &&
+                !switchedToPetsTab &&
+                rowCount > 7 &&
+                queryPrefersPets(exactTarget || job.item)
+              ) {
+                const clickedPets = await selectCategoryTab("Pets");
+                if (clickedPets) {
+                  switchedToPetsTab = true;
+                  const petTiles = await collectGridTiles(gridRoot, { maxPages: 4, exactTarget });
+                  for (const t of petTiles) {
+                    collected.push({ alt: t.alt, dataType: t.dataType, queryUsed: q });
+                  }
+                  decision = evaluateCandidates(job.item, collected, searchHints, exactTarget, 12);
+                  if ((decision.mode === "exact" || decision.mode === "high_fuzzy") && decision.winner) {
+                    break;
+                  }
+                }
+              }
+            }
+          }
+
+          // Stage 2: conditional prefix/substring fallback when Stage 1 yields zero plausible candidates
+          const hasPlausible = decision.candidates.some((c) => c.score >= 0.42);
+          if (!exactTarget && !decision.winner && !hasPlausible) {
+            if (collected.length === 0) {
+              await selectCategoryTab("All");
+            }
+            const alreadyTried = new Set(queries.map((q) => q.toLowerCase()));
+            const fallbackQueries = buildFallbackPrefixQueries(job.item, alreadyTried, 4);
+            for (let fi = 0; fi < fallbackQueries.length; fi++) {
+              const fq = fallbackQueries[fi];
+              const visible = await searchAndReadTiles(searchInput, fq, gridRoot, null);
+              lastQuery = fq;
+              for (const t of visible) {
+                collected.push({ alt: t.alt, dataType: t.dataType, queryUsed: fq });
+              }
+              decision = evaluateCandidates(job.item, collected, searchHints, null, 12);
+              if ((decision.mode === "exact" || decision.mode === "high_fuzzy") && decision.winner) {
+                break;
+              }
+              const rowCount = Number(
+                (gridRoot && gridRoot.getAttribute && gridRoot.getAttribute("aria-rowcount")) || "0"
+              );
+              if (
+                !decision.winner &&
+                !switchedToPetsTab &&
+                rowCount > 7 &&
+                queryPrefersPets(job.item)
+              ) {
+                const clickedPets = await selectCategoryTab("Pets");
+                if (clickedPets) {
+                  switchedToPetsTab = true;
+                  const petTiles = await collectGridTiles(gridRoot, { maxPages: 4, exactTarget: null });
+                  for (const t of petTiles) {
+                    collected.push({ alt: t.alt, dataType: t.dataType, queryUsed: fq });
+                  }
+                  decision = evaluateCandidates(job.item, collected, searchHints, null, 12);
+                  if ((decision.mode === "exact" || decision.mode === "high_fuzzy") && decision.winner) {
+                    break;
+                  }
+                }
+              }
+              if (fi >= 0 && decision.candidates.some((c) => c.score >= 0.6)) {
+                break;
+              }
             }
           }
 
@@ -690,14 +1005,14 @@
           }
 
           const winner = decision.winner;
-          let targetTile = findExactTileElement(winner.alt, winner.dataType);
+          let targetTile = await scrollFindExactTile(gridRoot, winner.alt, winner.dataType);
           if (!targetTile && winner.queryUsed && winner.queryUsed !== lastQuery) {
-            await searchAndReadTiles(searchInput, winner.queryUsed, gridRoot);
-            targetTile = findExactTileElement(winner.alt, winner.dataType);
+            await searchAndReadTiles(searchInput, winner.queryUsed, gridRoot, winner.alt);
+            targetTile = await scrollFindExactTile(gridRoot, winner.alt, winner.dataType);
           }
           if (!targetTile) {
-            await searchAndReadTiles(searchInput, winner.alt, gridRoot);
-            targetTile = findExactTileElement(winner.alt, winner.dataType);
+            await searchAndReadTiles(searchInput, winner.alt, gridRoot, winner.alt);
+            targetTile = await scrollFindExactTile(gridRoot, winner.alt, winner.dataType);
           }
           if (!targetTile) {
             results.push({
@@ -795,6 +1110,21 @@
             status: "error",
             error: err instanceof Error ? err.message : String(err)
           });
+        } finally {
+          if (switchedToPetsTab) {
+            await selectCategoryTab("All");
+          }
+          if (i < jobs.length - 1) {
+            const remainingKeys = jobs
+              .slice(i + 1)
+              .map((j) => j && j.item_key)
+              .filter(Boolean);
+            if (remainingKeys.length > 0) {
+              browser.runtime
+                .sendMessage({ type: "LOOKUP_PROGRESS", item_keys: remainingKeys })
+                .catch(() => {});
+            }
+          }
         }
       }
     } finally {
@@ -819,15 +1149,326 @@
     return results;
   }
 
-  async function runLookupsBatched(jobs, { ignorePause = false } = {}) {
-    const allResults = [];
-    for (let offset = 0; offset < jobs.length; offset += MAX_CHUNK_SIZE) {
-      if (isPaused && !ignorePause) break;
-      const chunk = jobs.slice(offset, offset + MAX_CHUNK_SIZE);
-      const chunkResults = await runChunkInOneModal(chunk, { ignorePause });
-      allResults.push(...chunkResults);
+  const CATALOG_DB_NAME = "elvebredd-live-catalog-v1";
+  const CATALOG_STORE_NAME = "catalog";
+  const CATALOG_RECORD_KEY = "adopt-me";
+  const CATALOG_SLOT_SPECS = [
+    ["r_np", "rvalue - nopotion", true],
+    ["r_r", "rvalue - ride", false],
+    ["r_f", "rvalue - fly", false],
+    ["r_fr", "rvalue - fly&ride", false],
+    ["n_np", "nvalue - nopotion", false],
+    ["n_r", "nvalue - ride", false],
+    ["n_f", "nvalue - fly", false],
+    ["n_fr", "nvalue - fly&ride", false],
+    ["m_np", "mvalue - nopotion", false],
+    ["m_r", "mvalue - ride", false],
+    ["m_f", "mvalue - fly", false],
+    ["m_fr", "mvalue - fly&ride", false]
+  ];
+
+  function asFiniteNonNegNumber(val) {
+    if (typeof val === "number") {
+      return Number.isFinite(val) && val >= 0 && val <= 1000000 ? val : null;
     }
-    return allResults;
+    if (typeof val === "string" && val.trim() !== "") {
+      const n = Number(val.trim());
+      return Number.isFinite(n) && n >= 0 && n <= 1000000 ? n : null;
+    }
+    return null;
+  }
+
+  function readElvebreddCatalog(timeoutMs = 3000) {
+    if (typeof indexedDB === "undefined") {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+
+      let req;
+      try {
+        req = indexedDB.open(CATALOG_DB_NAME);
+      } catch (_) {
+        finish(null);
+        return;
+      }
+
+      // Never create an empty DB if Elvebredd hasn't populated it yet
+      req.onupgradeneeded = () => {
+        try {
+          req.transaction.abort();
+        } catch (_) {}
+        finish(null);
+      };
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        const closeDb = () => {
+          try {
+            db.close();
+          } catch (_) {}
+        };
+        try {
+          if (!db.objectStoreNames.contains(CATALOG_STORE_NAME)) {
+            closeDb();
+            finish(null);
+            return;
+          }
+          const tx = db.transaction(CATALOG_STORE_NAME, "readonly");
+          const getReq = tx.objectStore(CATALOG_STORE_NAME).get(CATALOG_RECORD_KEY);
+          getReq.onerror = () => {
+            closeDb();
+            finish(null);
+          };
+          getReq.onsuccess = () => {
+            const rec = getReq.result;
+            closeDb();
+            if (!rec || !Array.isArray(rec.pets) || rec.pets.length === 0) {
+              finish(null);
+              return;
+            }
+            finish({
+              key: rec.key ? String(rec.key) : null,
+              version: rec.version !== undefined && rec.version !== null ? String(rec.version) : null,
+              count: typeof rec.count === "number" ? rec.count : rec.pets.length,
+              pets: rec.pets
+            });
+          };
+        } catch (_) {
+          closeDb();
+          finish(null);
+        }
+      };
+    });
+  }
+
+  function compactCatalogPayload(catalog) {
+    const items = [];
+    for (const p of catalog.pets) {
+      if (!p || typeof p !== "object") continue;
+      const name = String(p.name || "").trim();
+      if (!name) continue;
+      const v = {};
+      for (const [shortKey, longKey, allowFallback] of CATALOG_SLOT_SPECS) {
+        let num = asFiniteNonNegNumber(p[longKey]);
+        if (num === null && allowFallback) {
+          num = asFiniteNonNegNumber(p.rvalue);
+          if (num === null) num = asFiniteNonNegNumber(p.value);
+        }
+        if (num === null) continue;
+        if (shortKey !== "r_np" && num <= 0) continue;
+        v[shortKey] = num;
+      }
+      if (Object.keys(v).length === 0) continue;
+      const entry = { n: name, v };
+      if (p.type) entry.t = String(p.type).trim().toLowerCase();
+      if (typeof p["fly&ride?"] === "boolean") entry.fr = p["fly&ride?"];
+      items.push(entry);
+    }
+    return {
+      version: catalog.version,
+      key: catalog.key,
+      count: catalog.count,
+      items
+    };
+  }
+
+  function readCatalogSlotValue(pet, variant, potions) {
+    const normVar = String(variant || "Normal").trim().toUpperCase();
+    const normPot = String(potions || "NP").trim().toUpperCase();
+    const varPrefix = normVar === "N" ? "nvalue" : normVar === "M" ? "mvalue" : "rvalue";
+    const potSuffix =
+      normPot === "FR" ? "fly&ride" : normPot === "F" ? "fly" : normPot === "R" ? "ride" : "nopotion";
+
+    let num = asFiniteNonNegNumber(pet[`${varPrefix} - ${potSuffix}`]);
+    if (num === null && varPrefix === "rvalue" && potSuffix === "nopotion") {
+      num = asFiniteNonNegNumber(pet.rvalue);
+      if (num === null) num = asFiniteNonNegNumber(pet.value);
+    }
+    if (num === null) return null;
+    if (!(varPrefix === "rvalue" && potSuffix === "nopotion") && num <= 0) return null;
+    return num;
+  }
+
+  function buildCatalogIndex(catalog) {
+    const rawCandidates = [];
+    const byNormName = new Map();
+    const byCompactName = new Map();
+    for (const p of catalog.pets) {
+      if (!p || !p.name) continue;
+      const name = String(p.name).trim();
+      if (!name) continue;
+      const dtype = String(p.type || "").trim().toLowerCase();
+      rawCandidates.push({ alt: name, data_type: dtype });
+
+      const norm = normalizeText(name);
+      if (norm) {
+        let bucket = byNormName.get(norm);
+        if (!bucket) {
+          bucket = [];
+          byNormName.set(norm, bucket);
+        }
+        bucket.push(p);
+      }
+      const compact = norm.replace(/\s+/g, "");
+      if (compact) {
+        let cBucket = byCompactName.get(compact);
+        if (!cBucket) {
+          cBucket = [];
+          byCompactName.set(compact, cBucket);
+        }
+        cBucket.push(p);
+      }
+    }
+    return { rawCandidates, byNormName, byCompactName };
+  }
+
+  function pickPreferredPetFromBucket(bucket, preferPets) {
+    if (!bucket || bucket.length === 0) return null;
+    if (bucket.length === 1) return bucket[0];
+    if (preferPets) {
+      const petMatch = bucket.find((p) => String(p.type || "").trim().toLowerCase() === "pets");
+      if (petMatch) return petMatch;
+    }
+    return bucket[0];
+  }
+
+  function lookupJobInCatalog(job, catalog, index) {
+    if (!catalog || !Array.isArray(catalog.pets) || catalog.pets.length === 0) {
+      return null;
+    }
+    const exactTarget = job.exact_target ? String(job.exact_target).trim() : null;
+    const rawItem = String(job.item || "").trim();
+    const query = exactTarget || resolveAlias(rawItem) || rawItem;
+    const hints = Array.isArray(job.search_hints) ? job.search_hints : [];
+
+    // O(1) exact / compact fast path before scanning all 3,548 candidates
+    const normQuery = normalizeText(query);
+    const compactQuery = normQuery.replace(/\s+/g, "");
+    const preferPets = queryPrefersPets(query);
+    const fastBucket =
+      (normQuery && index.byNormName.get(normQuery)) ||
+      (compactQuery && index.byCompactName.get(compactQuery)) ||
+      null;
+    if (fastBucket && fastBucket.length > 0) {
+      const fastPet = pickPreferredPetFromBucket(fastBucket, preferPets);
+      if (fastPet) {
+        const fastVal = readCatalogSlotValue(fastPet, job.variant, job.potions);
+        if (fastVal !== null) {
+          return {
+            item_key: job.item_key,
+            item: job.item,
+            variant: job.variant,
+            potions: job.potions,
+            shark_value: fastVal,
+            matched_name: String(fastPet.name).trim(),
+            match_mode: exactTarget ? "gemini_high" : "exact",
+            match_score: 1.0,
+            source: "indexeddb_catalog",
+            status: "ok"
+          };
+        }
+      }
+    }
+
+    const decision = evaluateCandidates(query, index.rawCandidates, hints, exactTarget, 12);
+    if (!decision || !decision.winner) {
+      if (catalog.pets.length >= 100) {
+        return {
+          item_key: job.item_key,
+          item: job.item,
+          variant: job.variant,
+          potions: job.potions,
+          status: "ambiguous",
+          candidates: (decision && decision.candidates) || [],
+          source: "indexeddb_catalog",
+          error:
+            decision && decision.candidates && decision.candidates.length > 0
+              ? `Ambiguous item '${job.item}' in catalog (v${catalog.version || "?"})`
+              : `No matching item '${job.item}' in catalog (v${catalog.version || "?"})`
+        };
+      }
+      return null;
+    }
+
+    const winner = decision.winner;
+    const winNorm = normalizeText(winner.alt);
+    const winType = String(winner.data_type || "").trim().toLowerCase();
+    const bucket = index.byNormName.get(winNorm) || [];
+    const pet =
+      bucket.find((p) => !winType || String(p.type || "").trim().toLowerCase() === winType) ||
+      bucket[0] ||
+      null;
+
+    if (!pet) return null;
+    const sharkValue = readCatalogSlotValue(pet, job.variant, job.potions);
+    if (sharkValue === null) {
+      return null; // Fall back to DOM calculator lookup for missing slot
+    }
+
+    return {
+      item_key: job.item_key,
+      item: job.item,
+      variant: job.variant,
+      potions: job.potions,
+      shark_value: sharkValue,
+      matched_name: String(pet.name || winner.alt).trim(),
+      match_mode: exactTarget ? "gemini_high" : decision.mode,
+      match_score: winner.score,
+      source: "indexeddb_catalog",
+      status: "ok"
+    };
+  }
+
+  async function runLookupsBatched(jobs, { ignorePause = false, isManagedTab = false } = {}) {
+    const orderedResults = new Array(jobs.length);
+    const domFallbackItems = [];
+
+    const catalog = await readElvebreddCatalog(2500);
+    if (catalog && Array.isArray(catalog.pets) && catalog.pets.length > 0) {
+      const index = buildCatalogIndex(catalog);
+      for (let i = 0; i < jobs.length; i++) {
+        if (isPaused && !ignorePause) break;
+        const job = jobs[i];
+        const hit = lookupJobInCatalog(job, catalog, index);
+        if (hit) {
+          orderedResults[i] = hit;
+        } else {
+          domFallbackItems.push({ idx: i, job });
+        }
+      }
+    } else {
+      for (let i = 0; i < jobs.length; i++) {
+        domFallbackItems.push({ idx: i, job: jobs[i] });
+      }
+    }
+
+    if (domFallbackItems.length > 0) {
+      for (let offset = 0; offset < domFallbackItems.length; offset += MAX_CHUNK_SIZE) {
+        if (isPaused && !ignorePause) break;
+        const slice = domFallbackItems.slice(offset, offset + MAX_CHUNK_SIZE);
+        const chunkResults = await runChunkInOneModal(
+          slice.map((s) => s.job),
+          { ignorePause, isManagedTab }
+        );
+        for (let k = 0; k < slice.length; k++) {
+          if (chunkResults[k] !== undefined) {
+            orderedResults[slice[k].idx] = chunkResults[k];
+          }
+        }
+      }
+    }
+
+    return orderedResults.filter(Boolean);
   }
 
   // --- Minimal Shadow DOM Status Pill ---
@@ -951,7 +1592,12 @@
     if (!msg || typeof msg !== "object") return undefined;
 
     if (msg.type === "PING_CONTENT") {
-      return Promise.resolve({ ok: true, busy: isRunningBatch, paused: isPaused });
+      return Promise.resolve({
+        ok: true,
+        busy: isRunningBatch,
+        paused: isPaused,
+        offerSlotsUsed: getOfferButtons().length
+      });
     }
 
     if (msg.type === "BRIDGE_STATE_UPDATE") {
@@ -966,13 +1612,30 @@
       return Promise.resolve({ ok: true });
     }
 
+    if (msg.type === "GET_CATALOG") {
+      return readElvebreddCatalog(5000)
+        .then((catalog) => {
+          if (!catalog) {
+            return { ok: false, error: "Elvebredd IndexedDB catalog not ready yet." };
+          }
+          return { ok: true, ...compactCatalogPayload(catalog) };
+        })
+        .catch((err) => ({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        }));
+    }
+
     if (msg.type === "RUN_LOOKUPS") {
       if (isRunningBatch) {
         return Promise.resolve({ ok: false, error: "Lookup batch already running in this tab" });
       }
       const jobs = Array.isArray(msg.jobs) ? msg.jobs : [];
       isRunningBatch = true;
-      return runLookupsBatched(jobs, { ignorePause: Boolean(msg.ignorePause) })
+      return runLookupsBatched(jobs, {
+        ignorePause: Boolean(msg.ignorePause),
+        isManagedTab: Boolean(msg.isManagedTab)
+      })
         .then((results) => ({ ok: true, results }))
         .catch((err) => ({
           ok: false,
@@ -1005,4 +1668,21 @@
       renderPill();
     })
     .catch(() => renderPill());
+
+  // Notify background once IndexedDB catalog is ready so VPS stays auto-synced
+  setTimeout(() => {
+    readElvebreddCatalog(2500)
+      .then((catalog) => {
+        if (!catalog) return;
+        browser.runtime
+          .sendMessage({
+            type: "CATALOG_AVAILABLE",
+            version: catalog.version,
+            key: catalog.key,
+            count: catalog.count
+          })
+          .catch(() => {});
+      })
+      .catch(() => {});
+  }, 2000);
 })();

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -130,6 +131,7 @@ class PriceBridgeServer:
         pending_prices = self.store.list_pending_price_requests()
         failed_prices = self.store.list_failed_price_requests()
         price_pending_jobs = self.store.get_price_pending_jobs()
+        catalog_meta = self.store.get_catalog_meta()
         age = self.seconds_since_last_seen
         ws_live = self.ws_connected
         ws_paused = (
@@ -167,6 +169,12 @@ class PriceBridgeServer:
             ],
             "failed_price_count": len(failed_prices),
             "price_pending_jobs": len(price_pending_jobs),
+            "catalog_version": catalog_meta["version"],
+            "catalog_key": catalog_meta["catalog_key"],
+            "catalog_count": catalog_meta["count"],
+            "catalog_entries": catalog_meta["entries"],
+            "catalog_synced_at": catalog_meta["synced_at"],
+            "catalog_verified_at": catalog_meta["verified_at"],
             "server_time": audit_tools.utc_now_iso(),
         }
 
@@ -401,19 +409,33 @@ class PriceBridgeServer:
                 req_var = str((req_row or {}).get("variant") or entry.get("variant") or "Normal").strip()
                 req_pot = str((req_row or {}).get("potions") or entry.get("potions") or "NP").strip()
                 ctx_snippet = str((req_row or {}).get("context_snippet") or "").strip()
+                source_channel_id = str((req_row or {}).get("source_channel_id") or "").strip() or None
 
                 picked_name: str | None = None
                 pick_reason = ""
                 pick_generic = False
                 if self.on_disambiguate_item is not None and not already_tried and candidates:
                     try:
-                        disamb = await self.on_disambiguate_item(
-                            raw_item=req_item,
-                            variant=req_var,
-                            potions=req_pot,
-                            candidates=candidates,
-                            context_snippet=ctx_snippet,
-                        )
+                        disamb_kwargs: dict[str, Any] = {
+                            "raw_item": req_item,
+                            "variant": req_var,
+                            "potions": req_pot,
+                            "candidates": candidates,
+                            "context_snippet": ctx_snippet,
+                        }
+                        try:
+                            sig = inspect.signature(self.on_disambiguate_item)
+                            accepts_var_kw = any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            )
+                            if accepts_var_kw or "item_key" in sig.parameters:
+                                disamb_kwargs["item_key"] = item_key
+                            if accepts_var_kw or "source_channel_id" in sig.parameters:
+                                disamb_kwargs["source_channel_id"] = source_channel_id
+                        except (TypeError, ValueError):
+                            pass
+                        disamb = await self.on_disambiguate_item(**disamb_kwargs)
                         if isinstance(disamb, dict):
                             picked_name = str(disamb.get("selected_name") or "").strip() or None
                             pick_reason = str(disamb.get("reason") or "").strip()
@@ -476,6 +498,10 @@ class PriceBridgeServer:
         requeued_jobs: list[dict[str, Any]] = []
         if resolved_items:
             requeued_jobs = self.store.requeue_ready_price_pending_jobs(
+                ttl_hours=self.boundary_ttl_hours,
+                stable_ttl_hours=self.stable_ttl_hours,
+            )
+            self.store.requeue_expired_price_pending_dependencies(
                 ttl_hours=self.boundary_ttl_hours,
                 stable_ttl_hours=self.stable_ttl_hours,
             )
@@ -543,7 +569,7 @@ class PriceBridgeServer:
         return web.json_response({"ok": True, **self.get_status_dict()})
 
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(heartbeat=25.0)
+        ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=16 * 1024 * 1024)
         await ws.prepare(request)
 
         client_id = str(request.query.get("client_id") or "firefox-extension")[:120]
@@ -560,15 +586,23 @@ class PriceBridgeServer:
         logger.info("Firefox price bridge WebSocket connected (%s, paused=%s).", client_id, paused)
 
         try:
+            catalog_meta = self.store.get_catalog_meta()
             await ws.send_json(
                 {
                     "type": "hello",
                     "pending_count": len(self.store.list_pending_price_requests()),
                     "price_pending_jobs": len(self.store.get_price_pending_jobs()),
+                    "catalog_version": catalog_meta["version"],
+                    "catalog_key": catalog_meta["catalog_key"],
+                    "catalog_count": catalog_meta["count"],
                     "server_time": audit_tools.utc_now_iso(),
                 }
             )
             if not paused:
+                self.store.requeue_expired_price_pending_dependencies(
+                    ttl_hours=self.boundary_ttl_hours,
+                    stable_ttl_hours=self.stable_ttl_hours,
+                )
                 await self.push_pending_jobs()
 
             async for msg in ws:
@@ -610,13 +644,45 @@ class PriceBridgeServer:
                         meta = self._ws_clients.get(ws, {})
                         if not meta.get("paused", False):
                             await self.push_pending_jobs()
+                    elif mtype == "progress":
+                        prog_client = str(payload.get("client_id") or client_id)[:120]
+                        self._record_heartbeat(client_id=prog_client)
+                        raw_keys = payload.get("item_keys")
+                        if isinstance(raw_keys, list) and raw_keys:
+                            self.store.extend_price_request_leases(
+                                [str(k) for k in raw_keys if k],
+                                client_id=prog_client,
+                            )
+                    elif mtype == "catalog_verified":
+                        ver_val = str(payload.get("version") or "").strip()
+                        ver_client = str(payload.get("client_id") or client_id)[:120]
+                        self._record_heartbeat(client_id=ver_client)
+                        if ver_val and self.store.touch_catalog_verified(ver_val):
+                            requeued_jobs = self.store.requeue_ready_price_pending_jobs(
+                                ttl_hours=self.boundary_ttl_hours,
+                                stable_ttl_hours=self.stable_ttl_hours,
+                            )
+                            if requeued_jobs:
+                                self.notify_cache_updated()
+                                if self.on_prices_updated is not None:
+                                    try:
+                                        await self.on_prices_updated([], requeued_jobs)
+                                    except Exception as exc:
+                                        logger.warning(
+                                            "on_prices_updated callback error after catalog_verified: %s",
+                                            exc,
+                                        )
                     elif mtype == "ping":
                         self._record_heartbeat(client_id=client_id)
+                        catalog_meta = self.store.get_catalog_meta()
                         await ws.send_json(
                             {
                                 "type": "pong",
                                 "pending_count": len(self.store.list_pending_price_requests()),
                                 "price_pending_jobs": len(self.store.get_price_pending_jobs()),
+                                "catalog_version": catalog_meta["version"],
+                                "catalog_key": catalog_meta["catalog_key"],
+                                "catalog_count": catalog_meta["count"],
                                 "server_time": audit_tools.utc_now_iso(),
                             }
                         )
@@ -701,10 +767,84 @@ class PriceBridgeServer:
         resp_body = await self._process_results(client_id, body["results"])
         return web.json_response(resp_body)
 
+    async def _handle_catalog_sync(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body."}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object."}, status=400)
+
+        raw_items = body.get("items") if isinstance(body.get("items"), list) else body.get("pets")
+        if not isinstance(raw_items, list) or len(raw_items) == 0:
+            return web.json_response(
+                {"ok": False, "error": "Expected non-empty 'items' or 'pets' list."},
+                status=400,
+            )
+        if len(raw_items) > 25_000:
+            return web.json_response(
+                {"ok": False, "error": f"Catalog too large ({len(raw_items)} items; max 25000)."},
+                status=400,
+            )
+
+        client_id = str(body.get("client_id") or "firefox-extension")[:120]
+        self._record_heartbeat(client_id=client_id, version=body.get("extension_version"))
+
+        version = body.get("version")
+        catalog_key = body.get("key") or body.get("catalog_key")
+        raw_count = body.get("count")
+        count = int(raw_count) if isinstance(raw_count, int) and raw_count >= 0 else None
+
+        stats = self.store.bulk_upsert_catalog(
+            raw_items,
+            version=version,
+            catalog_key=str(catalog_key) if catalog_key is not None else None,
+            count=count,
+        )
+        requeued_jobs: list[dict[str, Any]] = []
+        if stats["entries_upserted"] > 0:
+            requeued_jobs = self.store.requeue_ready_price_pending_jobs(
+                ttl_hours=self.boundary_ttl_hours,
+                stable_ttl_hours=self.stable_ttl_hours,
+            )
+            self.store.requeue_expired_price_pending_dependencies(
+                ttl_hours=self.boundary_ttl_hours,
+                stable_ttl_hours=self.stable_ttl_hours,
+            )
+            self.notify_cache_updated()
+            if (stats["resolved_items"] or requeued_jobs) and self.on_prices_updated is not None:
+                try:
+                    await self.on_prices_updated(stats["resolved_items"], requeued_jobs)
+                except Exception as exc:
+                    logger.warning("on_prices_updated callback error after catalog sync: %s", exc)
+
+        logger.info(
+            "Catalog sync from %s: v%s (%s) — %d items, %d cache entries, %d pending resolved, %d jobs requeued.",
+            client_id,
+            stats["version"] or "?",
+            stats["catalog_key"] or "no-key",
+            stats["items_received"],
+            stats["entries_upserted"],
+            stats["resolved_requests"],
+            len(requeued_jobs),
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "version": stats["version"],
+                "catalog_key": stats["catalog_key"],
+                "items_received": stats["items_received"],
+                "entries_upserted": stats["entries_upserted"],
+                "resolved_requests": stats["resolved_requests"],
+                "requeued_jobs": len(requeued_jobs),
+                "synced_at": stats["synced_at"],
+            }
+        )
+
     def build_app(self) -> web.Application:
         app = web.Application(
             middlewares=[self._cors_and_auth_middleware],
-            client_max_size=256 * 1024,
+            client_max_size=16 * 1024 * 1024,
         )
         app.router.add_get("/health", self._handle_health)
         app.router.add_get("/api/status", self._handle_status)
@@ -712,6 +852,7 @@ class PriceBridgeServer:
         app.router.add_post("/api/heartbeat", self._handle_heartbeat)
         app.router.add_post("/api/jobs/claim", self._handle_claim_jobs)
         app.router.add_post("/api/jobs/result", self._handle_submit_results)
+        app.router.add_post("/api/catalog/sync", self._handle_catalog_sync)
         return app
 
     async def start(self) -> None:
