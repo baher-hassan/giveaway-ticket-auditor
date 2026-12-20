@@ -146,9 +146,11 @@ class BrowserManager:
             ctx_kwargs["timezone_id"] = self.config.playwright_timezone_id
 
         self._tickettool_context = await browser.new_context(**ctx_kwargs)
+        # Keep stylesheets enabled: Ticket Tool's Vite SPA uses __vitePreload CSS chunks
+        # and aborts mounting the api.tickettool.xyz transcript iframe if CSS fails to load.
         await self._install_route_filter(
             self._tickettool_context,
-            block_stylesheets=True,
+            block_stylesheets=False,
             block_images=True,
         )
         self._tickettool_auth_mtime = current_mtime

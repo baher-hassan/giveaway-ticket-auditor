@@ -374,7 +374,7 @@ class TestDiscordMessageExtractor(unittest.TestCase):
 class TestPipelineAndEmbeds(unittest.TestCase):
     def test_end_to_end_pipeline_and_rate_limiter(self) -> None:
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 cfg = _make_test_config(root)
                 store = AuditStore(
@@ -641,7 +641,7 @@ class TestHostingReadiness(unittest.TestCase):
 
     def test_browser_manager_idle_shutdown_and_crash_detection(self) -> None:
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 cfg = BotConfig(
                     project_root=root,
@@ -717,7 +717,7 @@ class TestHostingReadiness(unittest.TestCase):
 
     def test_pipeline_closes_browser_after_audit_when_configured(self) -> None:
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 cfg = BotConfig(
                     project_root=root,
@@ -776,7 +776,7 @@ class TestHostingReadiness(unittest.TestCase):
 
     def test_bot_command_hash_heartbeat_auth_auto_resume_and_expiry_warning(self) -> None:
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 hc_file = root / "heartbeat"
                 auth_file = root / "secrets" / "tickettool-auth.json"
@@ -847,7 +847,7 @@ class TestHostingReadiness(unittest.TestCase):
                     bot._auth_alert_sent = True
                     bot._last_seen_auth_mtime = 1.0
 
-                    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+                    now = datetime.now(timezone.utc)
                     auth_file.write_text(
                         json.dumps(
                             {
@@ -892,7 +892,7 @@ class TestHostingReadiness(unittest.TestCase):
         from bot.price_bridge import PriceBridgeServer
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 store = AuditStore(
                     db_path=root / "data" / "auditor.db",
@@ -1065,7 +1065,7 @@ class TestHostingReadiness(unittest.TestCase):
         from bot.price_bridge import PriceBridgeServer
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 store = AuditStore(
                     db_path=root / "data" / "auditor.db",
@@ -1121,7 +1121,7 @@ class TestHostingReadiness(unittest.TestCase):
         from bot.price_bridge import PriceBridgeServer
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 cfg = BotConfig(
                     project_root=root,
@@ -1273,7 +1273,7 @@ class TestHostingReadiness(unittest.TestCase):
 
     def test_setup_hook_clears_guild_duplicates_and_syncs_globally_only(self) -> None:
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 cfg = BotConfig(
                     project_root=root,
@@ -1343,7 +1343,7 @@ class TestHostingReadiness(unittest.TestCase):
         from bot.llm_auditor import GeminiAuditor
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 rubric = root / "bot" / "prompts" / "audit_rubric.md"
                 rubric.parent.mkdir(parents=True, exist_ok=True)
@@ -1474,7 +1474,7 @@ class TestHostingReadiness(unittest.TestCase):
         from bot.price_bridge import PriceBridgeServer
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 store = AuditStore(
                     db_path=root / "data" / "auditor.db",
@@ -1800,7 +1800,7 @@ class TestHostingReadiness(unittest.TestCase):
         from bot.price_bridge import PriceBridgeServer
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 root = Path(td)
                 store = AuditStore(
                     db_path=root / "auditor.db",
