@@ -2778,6 +2778,46 @@ class TestHostingReadiness(unittest.TestCase):
             finally:
                 store.close()
 
+            # 5. Legacy DB upgrade (existing elvebredd_cache table missing compact_name)
+            import sqlite3
+
+            legacy_db = tmp_path / "legacy.db"
+            conn = sqlite3.connect(legacy_db)
+            conn.execute(
+                """
+                CREATE TABLE elvebredd_cache (
+                    item_key TEXT PRIMARY KEY,
+                    item TEXT NOT NULL,
+                    variant TEXT NOT NULL,
+                    potions TEXT NOT NULL,
+                    shark_value REAL NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    notes TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO elvebredd_cache (item_key, item, variant, potions, shark_value, updated_at, notes)
+                VALUES ('frost_dragon|Normal|FR', 'Frost Dragon', 'Normal', 'FR', 335.0, '2026-12-18T12:00:00Z', 'legacy')
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            legacy_store = AuditStore(
+                legacy_db,
+                tmp_path / "legacy-index.json",
+                tmp_path / "legacy-cache.json",
+            )
+            legacy_store.initialize()
+            try:
+                hit = legacy_store.get_cached_item("FrostDragon", "Normal", "FR", now=t0)
+                self.assertEqual(hit["status"], "HIT")
+                self.assertEqual(hit["entry"]["shark_value"], 335.0)
+            finally:
+                legacy_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

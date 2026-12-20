@@ -63,9 +63,6 @@ CREATE TABLE IF NOT EXISTS elvebredd_cache (
     notes TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_elvebredd_cache_compact
-    ON elvebredd_cache (compact_name, variant, potions);
-
 CREATE TABLE IF NOT EXISTS elvebredd_value_updates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     item_key TEXT NOT NULL,
