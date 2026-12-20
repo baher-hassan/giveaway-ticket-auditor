@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,113 @@ from scripts import audit_tools
 logger = logging.getLogger(__name__)
 
 _QUALITATIVE_IDS = ("R1", "R2", "R7", "R8", "R10", "R11", "R12", "R13")
+
+_CUSTOM_EMOJI_RE = re.compile(r"<a?:[^:\s]+:\d+>")
+_MARKDOWN_STRIP_RE = re.compile(r"[*_~`]+")
+_CLAIM_TIME_LINE_RE = re.compile(
+    r"^\s*(?:[^\w\s]+\s*)*claim\s*time\s*[:\-–—]\s*"
+    r"(\d+(?:\.\d+)?)\s*"
+    r"(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m)\b\s*\.?\s*$",
+    re.IGNORECASE,
+)
+_POST_DRAFT_CLAIM_CHANGE_RE = re.compile(
+    r"\bclaim\s*time\b|\bclaim\b.{0,25}\b\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m)\b",
+    re.IGNORECASE,
+)
+_DRAFT_TEMPLATE_MARKERS = (
+    "reminder:",
+    "requirements:",
+    "level/message",
+    "bypassers:",
+    "if you win",
+    "giveaway!",
+    "drop!",
+    "don't forget to thank",
+)
+
+
+def _parse_standalone_claim_time_minutes(text: str) -> float | None:
+    """Extract a standalone 'Claim time: <number> <unit>' value in minutes from message text."""
+    found: float | None = None
+    for raw_line in (text or "").splitlines():
+        cleaned = _CUSTOM_EMOJI_RE.sub("", raw_line)
+        cleaned = _MARKDOWN_STRIP_RE.sub("", cleaned).strip()
+        if not cleaned:
+            continue
+        match = _CLAIM_TIME_LINE_RE.match(cleaned)
+        if not match:
+            continue
+        amount = float(match.group(1))
+        unit = match.group(2).lower()
+        if unit.startswith("d"):
+            found = amount * 1440.0
+        elif unit.startswith("h"):
+            found = amount * 60.0
+        else:
+            found = amount
+    return found
+
+
+def _reconcile_claim_time_with_staff_draft(
+    parsed: ParsedTranscript,
+    extraction: TicketAIExtraction,
+    claim_time_minutes: float | None,
+) -> float | None:
+    """Prefer staff's final giveaway draft claim time if the LLM copied a superseded earlier form value."""
+    staff_authors = {s.strip().lstrip("@").lower() for s in extraction.main_staff if s and s.strip()}
+    if not staff_authors:
+        return claim_time_minutes
+
+    last_staff_draft: tuple[int, str, float] | None = None
+    earlier_claim_times: list[tuple[int, float]] = []
+
+    for idx, msg in enumerate(parsed.messages):
+        if msg.is_bot:
+            continue
+        combined = "\n".join([msg.text, *msg.embeds]).strip()
+        if not combined:
+            continue
+        parsed_mins = _parse_standalone_claim_time_minutes(combined)
+        if parsed_mins is None:
+            continue
+        author_key = (msg.author or "").strip().lstrip("@").lower()
+        low = combined.lower()
+        is_draft = sum(1 for marker in _DRAFT_TEMPLATE_MARKERS if marker in low) >= 2
+        if author_key in staff_authors and is_draft:
+            last_staff_draft = (idx, msg.ref, parsed_mins)
+        else:
+            earlier_claim_times.append((idx, parsed_mins))
+
+    if last_staff_draft is None:
+        return claim_time_minutes
+
+    draft_idx, draft_ref, draft_mins = last_staff_draft
+    if claim_time_minutes is not None and abs(claim_time_minutes - draft_mins) < 1e-6:
+        return claim_time_minutes
+
+    # Do not override if any later non-bot message negotiated a post-draft claim time change
+    for later_msg in parsed.messages[draft_idx + 1 :]:
+        if later_msg.is_bot:
+            continue
+        later_text = "\n".join([later_msg.text, *later_msg.embeds]).strip()
+        if later_text and _POST_DRAFT_CLAIM_CHANGE_RE.search(later_text):
+            return claim_time_minutes
+
+    matches_superseded_earlier = any(
+        earlier_idx < draft_idx and abs(earlier_mins - claim_time_minutes) < 1e-6
+        for earlier_idx, earlier_mins in earlier_claim_times
+    ) if claim_time_minutes is not None else True
+
+    if matches_superseded_earlier:
+        logger.info(
+            "Reconciled claim_time_minutes for ticket %s: %s -> %s (from final staff draft %s)",
+            parsed.channel_id,
+            claim_time_minutes,
+            draft_mins,
+            draft_ref,
+        )
+        return draft_mins
+    return claim_time_minutes
 
 
 @dataclass
@@ -266,6 +374,11 @@ def _build_compact_payload(
             }
         )
 
+    form_details_dict = extraction.form_details.model_dump()
+    form_details_dict["claim_time_minutes"] = _reconcile_claim_time_with_staff_draft(
+        parsed, extraction, form_details_dict.get("claim_time_minutes")
+    )
+
     payload: dict[str, Any] = {
         "url": parsed.url,
         "channel_id": parsed.channel_id,
@@ -278,7 +391,7 @@ def _build_compact_payload(
         "requested_type": extraction.requested_type,
         "posted_link": posted_link,
         "is_robux_gift_card_or_pass": extraction.is_robux_gift_card_or_pass,
-        "form_details": extraction.form_details.model_dump(),
+        "form_details": form_details_dict,
         "per_winner_payouts": _normalize_payouts(extraction, resolved_cache=resolved_cache, store=store),
         "image_checks": _merge_image_checks(parsed, extraction),
         "hold_proof": hold_proof_payload,

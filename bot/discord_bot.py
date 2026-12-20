@@ -32,7 +32,7 @@ from bot.embeds import (
 from bot.llm_auditor import DailyQuotaExceededError, GeminiAuditor
 from bot.pipeline import AuditPipeline, AuditRunResult
 from bot.price_bridge import PriceBridgeServer
-from bot.restart_command import register_restart_command
+from bot.restart_command import announce_restart_if_pending, register_restart_command
 from bot.storage import AuditStore
 from bot.ticket_fetcher import TicketFetcher, TicketToolAuthExpiredError
 from scripts import audit_tools
@@ -505,6 +505,7 @@ class TicketAuditorBot(discord.Client):
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._waiters: dict[int, asyncio.Future[_QueuedJobOutcome]] = {}
         self._auth_alert_sent: bool = False
+        self._restart_announced: bool = False
         self._last_seen_auth_mtime: float | None = self._read_auth_mtime()
         self._temp_dir = Path(tempfile.gettempdir()) / "giveaway_ticket_auditor_html"
         self._temp_dir.mkdir(parents=True, exist_ok=True)
@@ -612,6 +613,16 @@ class TicketAuditorBot(discord.Client):
 
     async def on_ready(self) -> None:
         logger.info("Logged into Discord as %s (ID: %s)", self.user, getattr(self.user, "id", "?"))
+        if not self._restart_announced:
+            self._restart_announced = True
+            try:
+                await announce_restart_if_pending(
+                    get_meta=self.store.get_meta,
+                    delete_meta=self.store.delete_meta,
+                    get_log_channel=self._get_log_channel,
+                )
+            except Exception as exc:
+                logger.warning("Failed to announce completed restart: %s", exc)
 
     # --- Helpers ---
 
@@ -1766,6 +1777,7 @@ class TicketAuditorBot(discord.Client):
             self.tree,
             is_allowed=self._is_allowed,
             get_log_channel=self._get_log_channel,
+            set_meta=self.store.set_meta,
         )
 
     async def _finalize_batch_report(

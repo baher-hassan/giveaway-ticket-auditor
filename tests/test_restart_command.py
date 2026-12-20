@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import discord
 from discord import app_commands
 
-from bot.restart_command import register_restart_command
+from bot.restart_command import (
+    PENDING_RESTART_META_KEY,
+    announce_restart_if_pending,
+    register_restart_command,
+)
+from bot.storage import AuditStore
 
 
 class _FakeUser:
@@ -27,6 +35,7 @@ def _build_tree(
     allowed_ids: set[int] | None = None,
     log_channel: object | None = None,
     get_log_channel_error: Exception | None = None,
+    set_meta: object | None = None,
 ) -> app_commands.Command:
     allowed = allowed_ids if allowed_ids is not None else {42}
     client = discord.Client(intents=discord.Intents.none())
@@ -41,6 +50,7 @@ def _build_tree(
         tree,
         is_allowed=lambda uid: uid in allowed,
         get_log_channel=_get_log_channel,
+        set_meta=set_meta,  # type: ignore[arg-type]
     )
     cmd = tree.get_command("restart")
     assert cmd is not None
@@ -125,5 +135,59 @@ class TestRestartCommand(unittest.TestCase):
                 "🔄 Restarting bot...", ephemeral=True
             )
             ix.client.close.assert_awaited_once()
+
+        asyncio.run(_run())
+
+    def test_persists_restart_marker_and_announces_once_on_startup(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                store = AuditStore(
+                    db_path=root / "auditor.db",
+                    audit_index_path=root / "audit-index.json",
+                    elvebredd_cache_path=root / "elvebredd-cache.json",
+                )
+                store.initialize()
+                try:
+                    log_ch = SimpleNamespace(send=AsyncMock())
+                    cmd = _build_tree(
+                        allowed_ids={42},
+                        log_channel=log_ch,
+                        set_meta=store.set_meta,
+                    )
+                    ix = _make_interaction(uid=42, name="toodd")
+
+                    await cmd.callback(ix)
+                    await asyncio.sleep(0)
+
+                    self.assertIsNotNone(store.get_meta(PENDING_RESTART_META_KEY))
+                    log_ch.send.assert_awaited_once()
+
+                    # Simulate bot startup after container restart
+                    announced = await announce_restart_if_pending(
+                        get_meta=store.get_meta,
+                        delete_meta=store.delete_meta,
+                        get_log_channel=AsyncMock(return_value=log_ch),
+                        now=time.time() + 4.5,
+                    )
+                    self.assertTrue(announced)
+                    self.assertIsNone(store.get_meta(PENDING_RESTART_META_KEY))
+                    self.assertEqual(log_ch.send.await_count, 2)
+                    back_msg = log_ch.send.call_args.args[0]
+                    self.assertIn("Restarted", back_msg)
+                    self.assertIn("toodd", back_msg)
+                    self.assertIn("42", back_msg)
+                    self.assertIn("s**", back_msg)
+
+                    # Subsequent reconnect / normal boot does not announce again
+                    announced_again = await announce_restart_if_pending(
+                        get_meta=store.get_meta,
+                        delete_meta=store.delete_meta,
+                        get_log_channel=AsyncMock(return_value=log_ch),
+                    )
+                    self.assertFalse(announced_again)
+                    self.assertEqual(log_ch.send.await_count, 2)
+                finally:
+                    store.close()
 
         asyncio.run(_run())

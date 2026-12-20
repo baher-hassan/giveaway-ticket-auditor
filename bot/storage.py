@@ -2123,6 +2123,10 @@ class AuditStore:
                 (key, str(value), now_iso),
             )
 
+    def delete_meta(self, key: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM bot_meta WHERE key = ?", (key,))
+
     def create_backup(
         self,
         backups_dir: Path,

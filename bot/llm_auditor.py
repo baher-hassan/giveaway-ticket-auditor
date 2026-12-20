@@ -91,13 +91,34 @@ class FormDetailsExtract(BaseModel):
     item_category: Literal[
         "ADOPT_ME", "ROBUX", "HOUSE", "NITRO_OR_DISCORD_SHOP", "MIXED", "OTHER"
     ] = "ADOPT_ME"
-    duration_minutes: float | None = None
-    claim_time_minutes: float | None = None
-    winner_count: int | None = None
-    bypasser_count: int | None = None
-    total_item_count: int | None = None
-    is_drawing: bool = False
-    requirements_summary: str | None = None
+    duration_minutes: float | None = Field(
+        default=None,
+        description="FINAL agreed/launched giveaway or drop duration in minutes (prefer staff's final confirmed draft or agreed chat update over donor's superseded initial form).",
+    )
+    claim_time_minutes: float | None = Field(
+        default=None,
+        description="FINAL agreed/launched winner claim time in minutes (ALWAYS prefer staff's final confirmed giveaway draft, e.g. 'Claim time: 24 hours' -> 1440, over donor's superseded unedited initial request such as '36h').",
+    )
+    winner_count: int | None = Field(
+        default=None,
+        description="FINAL agreed number of winners from staff's confirmed draft or final form.",
+    )
+    bypasser_count: int | None = Field(
+        default=None,
+        description="FINAL count of bypassers listed in staff's confirmed giveaway draft (prefer final draft over initial form if staff added or removed bypassers).",
+    )
+    total_item_count: int | None = Field(
+        default=None,
+        description="Total quantity of items/pets across all winners in the FINAL agreed prize.",
+    )
+    is_drawing: bool = Field(
+        default=False,
+        description="True if the FINAL approved giveaway requirements include drawing/art.",
+    )
+    requirements_summary: str | None = Field(
+        default=None,
+        description="Concise summary of the FINAL approved requirements from staff's confirmed giveaway draft (or null if none).",
+    )
 
 
 class CloseoutExtract(BaseModel):
@@ -145,7 +166,9 @@ class TicketAIExtraction(BaseModel):
     ] = "UNKNOWN"
     posted_link: str | None = None
     is_robux_gift_card_or_pass: bool = False
-    form_details: FormDetailsExtract
+    form_details: FormDetailsExtract = Field(
+        description="FINAL agreed/launched giveaway/drop terms (always prefer staff's final confirmed draft or later agreed change over the donor's superseded initial form)."
+    )
     per_winner_payouts: list[WinnerPayoutExtract] = Field(default_factory=list)
     image_checks: list[ImageCheckExtract] = Field(default_factory=list)
     hold_proof: HoldProofExtract = Field(default_factory=HoldProofExtract)

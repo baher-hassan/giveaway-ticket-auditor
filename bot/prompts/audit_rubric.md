@@ -11,7 +11,7 @@ Your ONLY job is to:
 ---
 
 ## Core Transcript Reading Rules
-1. **Edited Form Rule (`(edited)`):** Transcripts show ONLY post-edit text. Always evaluate the **FINAL agreed terms** (post-edit form + staff's final confirmed giveaway draft). NEVER flag a contradiction because an earlier staff message corrected pre-edit text.
+1. **Final Agreed Terms & Edited Messages (`(edited)`):** Transcripts show ONLY post-edit text. Always extract and evaluate the **FINAL agreed/launched terms**, NEVER a donor's superseded initial request. Whenever staff's final confirmed giveaway/drop draft (or a later agreed message in chat) corrects or overrides the donor's unedited initial form on `claim_time_minutes`, `duration_minutes`, `winner_count`, `bypasser_count`, `requirements_summary`, or prize details (e.g., donor requested `36h` claim time, staff drafted `Claim time: 24 hours`), **ALWAYS extract the value from staff's final confirmed draft/agreement**. NEVER flag a contradiction because an earlier staff message corrected pre-edit text.
 2. **Main Staff Attribution:** List ONLY the **MAIN staff** who reviewed, drafted, held, or launched the ticket (omit staff who only dropped in days later to post a winner's ticket ID).
 3. **Expired Images:** If an attachment is listed under `expired_or_unreadable_images` (`EXPIRED_IMAGE` / `UNREADABLE`), NEVER guess pet modifiers (`Normal`/`N`/`M`, `NP`/`F`/`R`/`FR`) or consent dates from chat text alone — mark the image check `EXPIRED_IMAGE` and the dependent rule (`R2` or `R8`) `UNCLEAR`.
 4. **Canonical Adopt Me Modifiers & Potion Identification:**

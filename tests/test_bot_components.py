@@ -3008,5 +3008,132 @@ class TestHostingReadiness(unittest.TestCase):
                 store.close()
 
 
+class TestStaffDraftClaimTimeReconciliation(unittest.TestCase):
+    def _build_parsed(self, messages_html: str) -> object:
+        html = f"<!DOCTYPE html><html><body><div class='chatlog'>{messages_html}</div></body></html>"
+        fetched = FetchedTranscript(
+            url=SAMPLE_URL,
+            channel_id="1584286952839184457",
+            bucket_id="1491267538418663434",
+            slug="transcript-khipperity-.html",
+            html=html,
+            source="test",
+            attachments={},
+        )
+        return parse_transcript(fetched)
+
+    def _msg_html(self, author: str, ts: str, body: str, *, edited: bool = False) -> str:
+        ed = '<span class="chatlog__edited-timestamp">(edited)</span>' if edited else ""
+        return (
+            '<div class="chatlog__message-group">'
+            f'<span class="chatlog__author-name">{author}</span>'
+            f'<span class="chatlog__timestamp">{ts}</span>'
+            f'<div class="chatlog__message">{ed}'
+            f'<div class="chatlog__content"><div class="markdown">{body}</div></div>'
+            "</div></div>"
+        )
+
+    def _make_extraction(self, claim_time_minutes: float | None) -> TicketAIExtraction:
+        return TicketAIExtraction(
+            donor=DonorExtract(username="khippers"),
+            main_staff=["alwaysmars"],
+            requested_type="GIVEAWAY",
+            posted_link="https://discord.com/channels/1128017896648491068/1131276440839659580/1589999999999990001",
+            form_details=FormDetailsExtract(
+                item_category="ADOPT_ME",
+                duration_minutes=4320.0,
+                claim_time_minutes=claim_time_minutes,
+                winner_count=1,
+                bypasser_count=2,
+                total_item_count=2,
+            ),
+            per_winner_payouts=[
+                WinnerPayoutExtract(
+                    winner_index=1,
+                    items=[PayoutItemExtract(name="Turtle", variant="Normal", potions="FR", quantity=1)],
+                )
+            ],
+            qualitative_rules=[
+                QualitativeRuleResult(rule_id="R1", status="PASS", reason="Complete form."),
+                QualitativeRuleResult(rule_id="R2", status="PASS", reason="Verified proof."),
+            ],
+        )
+
+    def test_reconciles_superseded_donor_claim_time_to_staff_final_draft(self) -> None:
+        from bot.pipeline import _build_compact_payload
+
+        msgs = (
+            self._msg_html(
+                "khippers",
+                "Dec 14, 2026 3:22 AM",
+                "type of giveaway - regular\nprize - fr turtle\ngiveaway length - 3 days\nclaim time - 36h",
+            )
+            + self._msg_html(
+                "alwaysmars",
+                "Dec 15, 2026 7:35 PM",
+                "Khip's Giveaway!\nReminder: Failure to meet the requirements...\n"
+                "Level/Message Requirement: Level 5+\nRequirements: Ping @khippers in #chat\n"
+                "🪐 **Claim time:** 24 hours\nBypassers: @kiwi @shadow\n"
+                "If you win and meet requirements, go to #tickets and select claim a giveaway prize.\nHow does this look?",
+                edited=True,
+            )
+            + self._msg_html("alwaysmars", "Dec 19, 2026 1:00 PM", "Winner claimed their prize!")
+        )
+        parsed = self._build_parsed(msgs)
+        extraction = self._make_extraction(claim_time_minutes=2160.0)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_test_config(Path(td))
+            payload = _build_compact_payload(parsed=parsed, extraction=extraction, config=cfg)
+        self.assertEqual(payload["form_details"]["claim_time_minutes"], 1440.0)
+
+    def test_reconciles_symmetrically_when_staff_draft_exceeds_limit(self) -> None:
+        from bot.pipeline import _build_compact_payload
+
+        msgs = (
+            self._msg_html("khippers", "Dec 14, 2026 3:22 AM", "claim time - 24h")
+            + self._msg_html(
+                "alwaysmars",
+                "Dec 15, 2026 7:35 PM",
+                "Khip's Giveaway!\nReminder: Failure to meet requirements...\n"
+                "<:planet:123456> **Claim time:** 36 hours\nBypassers: @kiwi",
+            )
+        )
+        parsed = self._build_parsed(msgs)
+        extraction = self._make_extraction(claim_time_minutes=1440.0)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_test_config(Path(td))
+            payload = _build_compact_payload(parsed=parsed, extraction=extraction, config=cfg)
+        self.assertEqual(payload["form_details"]["claim_time_minutes"], 2160.0)
+
+    def test_does_not_override_when_post_draft_chat_changes_claim_time(self) -> None:
+        from bot.pipeline import _build_compact_payload
+
+        msgs = (
+            self._msg_html("khippers", "Dec 14, 2026 3:22 AM", "claim time - 36h")
+            + self._msg_html(
+                "alwaysmars",
+                "Dec 15, 2026 7:35 PM",
+                "Khip's Giveaway!\nReminder: Failure to meet requirements...\nClaim time: 24 hours\nBypassers: @kiwi",
+            )
+            + self._msg_html("khippers", "Dec 15, 2026 7:40 PM", "Actually can we change claim time to 12 hours?")
+            + self._msg_html("alwaysmars", "Dec 15, 2026 7:41 PM", "Sure, set it to 12h!")
+        )
+        parsed = self._build_parsed(msgs)
+        extraction = self._make_extraction(claim_time_minutes=720.0)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_test_config(Path(td))
+            payload = _build_compact_payload(parsed=parsed, extraction=extraction, config=cfg)
+        self.assertEqual(payload["form_details"]["claim_time_minutes"], 720.0)
+
+    def test_schema_and_rubric_document_final_draft_override(self) -> None:
+        schema = FormDetailsExtract.model_json_schema()
+        desc = schema["properties"]["claim_time_minutes"].get("description", "")
+        self.assertIn("final confirmed giveaway draft", desc.lower())
+        rubric = (Path(__file__).resolve().parent.parent / "bot" / "prompts" / "audit_rubric.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Claim time: 24 hours", rubric)
+
+
 if __name__ == "__main__":
     unittest.main()
