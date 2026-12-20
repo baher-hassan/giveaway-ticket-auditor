@@ -3182,6 +3182,20 @@ class TestStaffDraftClaimTimeReconciliation(unittest.TestCase):
         self.assertIn("Total: **0.10** Frost", val_field_exact.value or "")
         self.assertNotIn("exact", val_field_exact.value or "")
 
+    def test_claim_time_parser_linear_on_long_decorative_dividers(self) -> None:
+        from bot.pipeline import _parse_standalone_claim_time_minutes
+
+        divider = "-" * 500 + "♡" + "━" * 500
+        evil_with_claim = "-" * 500 + " claim something not a duration"
+        t0 = time.monotonic()
+        self.assertIsNone(_parse_standalone_claim_time_minutes(divider))
+        self.assertIsNone(_parse_standalone_claim_time_minutes(evil_with_claim))
+        self.assertEqual(
+            _parse_standalone_claim_time_minutes(f"{divider}\n🪐 **Claim time:** 24 hours"),
+            1440.0,
+        )
+        self.assertLess(time.monotonic() - t0, 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

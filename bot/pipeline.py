@@ -30,7 +30,7 @@ _QUALITATIVE_IDS = ("R1", "R2", "R7", "R8", "R10", "R11", "R12", "R13")
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:[^:\s]+:\d+>")
 _MARKDOWN_STRIP_RE = re.compile(r"[*_~`]+")
 _CLAIM_TIME_LINE_RE = re.compile(
-    r"^\s*(?:[^\w\s]+\s*)*claim\s*time\s*[:\-–—]\s*"
+    r"^[^\w]*claim\s*time\s*[:\-–—]\s*"
     r"(\d+(?:\.\d+)?)\s*"
     r"(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m)\b\s*\.?\s*$",
     re.IGNORECASE,
@@ -55,6 +55,8 @@ def _parse_standalone_claim_time_minutes(text: str) -> float | None:
     """Extract a standalone 'Claim time: <number> <unit>' value in minutes from message text."""
     found: float | None = None
     for raw_line in (text or "").splitlines():
+        if "claim" not in raw_line.lower():
+            continue
         cleaned = _CUSTOM_EMOJI_RE.sub("", raw_line)
         cleaned = _MARKDOWN_STRIP_RE.sub("", cleaned).strip()
         if not cleaned:
