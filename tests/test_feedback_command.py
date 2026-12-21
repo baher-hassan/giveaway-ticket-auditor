@@ -30,31 +30,36 @@ from bot.storage import AuditStore
 
 
 class TestCairoWeekWindow(unittest.TestCase):
-    def test_saturday_night_and_sunday_early_morning_same_week(self) -> None:
-        # Saturday 2026-10-31 23:30 Cairo (UTC+2 after DST ends Oct 30 -> 21:30 UTC)
-        sat_night = datetime(2026, 10, 31, 21, 30, tzinfo=timezone.utc)
-        # Sunday 2026-11-01 00:14 Cairo (22:14 UTC on Oct 31) — before Giveaway Boat ~2 AM reset
-        sun_early = datetime(2026, 10, 31, 22, 14, tzinfo=timezone.utc)
-        # Sunday 2026-11-01 03:00 Cairo (01:00 UTC) — still points to just-completed Sat 31/10 week
-        sun_morning = datetime(2026, 11, 1, 1, 0, tzinfo=timezone.utc)
+    def test_saturday_night_and_sunday_before_2am_same_week_then_rollover(self) -> None:
+        # Saturday 2026-12-26 23:30 Cairo (UTC+2 -> 21:30 UTC)
+        sat_night = datetime(2026, 12, 26, 21, 30, tzinfo=timezone.utc)
+        # Sunday 2026-12-27 01:00 Cairo (23:00 UTC on Dec 26) — before 2 AM rollover
+        sun_1am = datetime(2026, 12, 26, 23, 0, tzinfo=timezone.utc)
+        # Sunday 2026-12-27 02:05 Cairo (00:05 UTC on Dec 27) — rolls to next week!
+        sun_205am = datetime(2026, 12, 27, 0, 5, tzinfo=timezone.utc)
 
-        w1 = compute_cairo_week_window(sat_night)
-        w2 = compute_cairo_week_window(sun_early)
-        w3 = compute_cairo_week_window(sun_morning)
+        w_sat = compute_cairo_week_window(sat_night)
+        w_1am = compute_cairo_week_window(sun_1am)
+        w_205 = compute_cairo_week_window(sun_205am)
 
-        self.assertEqual(w1.week_key, "2026-10-31")
-        self.assertEqual(w1.period_label, "24/10 - 31/10")
-        self.assertEqual(w1, w2)
-        self.assertEqual(w2, w3)
+        self.assertEqual(w_sat.week_key, "2026-12-26")
+        self.assertEqual(w_sat.period_label, "20/12 - 26/12")
+        self.assertEqual(w_sat, w_1am)
+        self.assertEqual(w_205.week_key, "2027-01-02")
+        self.assertEqual(w_205.period_label, "27/12 - 02/01")
+        self.assertEqual(w_sat.end_utc_iso, w_205.start_utc_iso)
 
     def test_week_offset_and_zero_overlap(self) -> None:
-        ref = datetime(2026, 12, 21, 19, 0, tzinfo=timezone.utc)  # Monday Dec 21 Cairo
+        ref = datetime(2026, 12, 21, 20, 30, tzinfo=timezone.utc)  # Monday Dec 21 22:30 Cairo
         current = compute_cairo_week_window(ref, week_offset=0)
         prev = compute_cairo_week_window(ref, week_offset=-1)
         nxt = compute_cairo_week_window(ref, week_offset=1)
 
-        self.assertEqual(current.week_key, "2026-12-19")
-        self.assertEqual(current.period_label, "12/12 - 19/12")
+        self.assertEqual(current.week_key, "2026-12-26")
+        self.assertEqual(current.period_label, "20/12 - 26/12")
+        self.assertEqual(current.start_utc_iso, "2026-12-19T22:00:00Z")
+        self.assertEqual(current.end_utc_iso, "2026-12-26T22:00:00Z")
+        self.assertEqual(nxt.period_label, "27/12 - 02/01")
         self.assertEqual(prev.end_utc_iso, current.start_utc_iso)
         self.assertEqual(current.end_utc_iso, nxt.start_utc_iso)
 
@@ -63,7 +68,7 @@ class TestCairoWeekWindow(unittest.TestCase):
         aug_sat = datetime(2026, 8, 1, 20, 30, tzinfo=timezone.utc)  # 23:30 EEST Sat Aug 1
         win = compute_cairo_week_window(aug_sat)
         self.assertEqual(win.week_key, "2026-08-01")
-        self.assertEqual(win.period_label, "25/07 - 01/08")
+        self.assertEqual(win.period_label, "26/07 - 01/08")
         # End is Sun 2026-08-02 00:00 EEST == Sat 2026-08-01 21:00 UTC
         self.assertEqual(win.end_utc_iso, "2026-08-01T21:00:00Z")
 
@@ -400,6 +405,38 @@ class TestPasteToTemplate(unittest.TestCase):
         self.assertIn("{messages} - {messages_score}/10", tpl)
         self.assertIn("{tickets} - {tickets_score}/10", tpl)
 
+    def test_custom_emoji_arrow_separator_replaces_hardcoded_counts(self) -> None:
+        saved_tpl = (
+            "# {name}'s Stocker Review ({date_range}) 🍪\n"
+            "<a:dc_star_orange:1115366324923793560>**Weekly Messages:** ~2000 <:Arrow:1277776308000129065> {messages_score}/10\n"
+            "<a:dc_star_pink:1115366320444289055>**Weekly Tickets:** 5 <:Arrow:1277776308000129065> {tickets_score}/10\n"
+            "<a:dc_star_yellow:1032667566486851655>**Additional Comments:** {comments}\n"
+            "-# {mention}"
+        )
+        converted, detected = templatize_feedback_message(saved_tpl)
+        self.assertIn("messages", detected)
+        self.assertIn("tickets", detected)
+        self.assertIn("{messages} <:Arrow:1277776308000129065> {messages_score}/10", converted)
+        self.assertIn("{tickets} <:Arrow:1277776308000129065> {tickets_score}/10", converted)
+        self.assertNotIn("~2000", converted)
+        self.assertNotIn(" 5 ", converted)
+
+        rendered = render_feedback_template(
+            converted,
+            {
+                "name": "Vani",
+                "date_range": "20/12 - 26/12",
+                "messages": "229",
+                "messages_score": "8",
+                "tickets": "2",
+                "tickets_score": "10",
+                "comments": "Good job!",
+                "mention": "@Vani",
+            },
+        )
+        self.assertIn("229 <:Arrow:1277776308000129065> 8/10", rendered)
+        self.assertIn("2 <:Arrow:1277776308000129065> 10/10", rendered)
+
 
 class TestCommandRegistrationAndLogging(unittest.TestCase):
     def test_commands_register_and_hash_cleanly(self) -> None:
@@ -447,8 +484,40 @@ class TestCommandRegistrationAndLogging(unittest.TestCase):
         )
         names = {c.name for c in tree.get_commands()}
         self.assertTrue({"Capture Messages", "staff", "feedback-template", "feedback", "feedback-config"}.issubset(names))
+        staff_cmd = tree.get_command("staff")
+        self.assertIsInstance(staff_cmd, app_commands.Command)
+        fb_cmd = tree.get_command("feedback")
+        assert fb_cmd is not None
+        self.assertNotIn("cairo", fb_cmd.description.lower())
         digest = compute_command_tree_hash(tree, 123)
         self.assertEqual(len(digest), 64)
+
+        # Verify autocomplete deduplicates aliases already present in roster
+        async def _check_autocomplete() -> None:
+            store.upsert_staff_member(display_name="Vani", aliases=["vaniax"])
+            store.upsert_staff_member(display_name="Mars", aliases=["alwaysmars"])
+            jpath = root / "audits"
+            jpath.mkdir(exist_ok=True)
+            for idx, uname in enumerate(("vaniax", "alwaysmars", "tqshh"), start=1):
+                rec = {
+                    "ticket": {
+                        "channel_id": str(idx),
+                        "url": f"https://tickettool.xyz/{idx}",
+                        "closed_at": "Dec 21, 2026 12:00 PM",
+                        "staff": [{"username": uname}],
+                    },
+                    "verdict": {"overall": "PASS", "critical_fails": 0, "minor_fails": 0},
+                    "audit_meta": {"audited_at": "2026-12-21T12:00:00Z"},
+                }
+                store.record_audit_result(record=rec, json_path=jpath / f"{idx}.json")
+            ac_cb = fb_cmd._params["staff"].autocomplete  # type: ignore[attr-defined]
+            choices = await ac_cb(MagicMock(), "")
+            labels = [c.name for c in choices]
+            self.assertFalse(any(lbl == "vaniax (audit)" for lbl in labels), labels)
+            self.assertFalse(any(lbl == "alwaysmars (audit)" for lbl in labels), labels)
+            self.assertTrue(any(lbl == "tqshh (audit)" for lbl in labels), labels)
+
+        asyncio.run(_check_autocomplete())
         store.close()
         tmp.cleanup()
 
@@ -512,6 +581,7 @@ class TestCommandRegistrationAndLogging(unittest.TestCase):
                 self.assertTrue(state.logged)
                 self.assertTrue(view.confirm_btn.disabled)
                 self.assertEqual(state.log_jump_url, "https://discord.com/channels/1/1584643046308323482/777888")
+                self.assertNotIn("cairo", (state.build_embed().footer.text or "").lower())
             finally:
                 store.close()
                 tmp.cleanup()

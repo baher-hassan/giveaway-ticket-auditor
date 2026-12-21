@@ -411,7 +411,7 @@ class FeedbackDraftState:
         if self.log_jump_url:
             embed.add_field(name="Logged", value=f"[Jump to #feedback-logs message]({self.log_jump_url})", inline=False)
 
-        embed.set_footer(text=f"Window: {self.window.start_utc_iso} → {self.window.end_utc_iso} ({self.window.tz_name}) | Copy block below")
+        embed.set_footer(text=f"Window: {self.window.period_label} | Copy block below")
         return embed
 
 
@@ -695,16 +695,7 @@ def register_feedback_commands(
         lines.append(f"• {roster_note}")
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
-    # --- 2. /staff Roster Group ---
-
-    staff_group = app_commands.Group(
-        name="staff",
-        description="Manage the stocker roster for weekly feedback.",
-        allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
-        allowed_contexts=app_commands.AppCommandContext(
-            guild=True, dm_channel=True, private_channel=True
-        ),
-    )
+    # --- 2. /staff Roster Command (single consolidated command) ---
 
     async def _staff_autocomplete(
         _interaction: discord.Interaction,
@@ -713,75 +704,68 @@ def register_feedback_commands(
         needle = current.strip().lower()
         choices: list[app_commands.Choice[str]] = []
         seen: set[str] = set()
+        seen_compact: set[str] = set()
         for r in store.list_staff_members(active_only=False):
             name = str(r["display_name"])
+            all_keys = roster_entry_keys(r)
+            for k in all_keys:
+                seen.add(k)
+                compact = "".join(ch for ch in k if ch.isalnum())
+                if compact:
+                    seen_compact.add(compact)
+            seen.add(name.lower())
             status = "" if r.get("active", True) else " (inactive)"
             aliases = ", ".join(r.get("aliases") or [])
             label = f"{name}{status}" + (f" [{aliases}]" if aliases else "")
             if needle and needle not in label.lower():
                 continue
-            if name.lower() not in seen:
-                seen.add(name.lower())
+            if len(choices) < 25:
                 choices.append(app_commands.Choice(name=label[:100], value=name[:100]))
                 if len(choices) >= 25:
                     return choices
         for name in store.list_recent_primary_staff_names(limit=25):
-            if needle and needle not in name.lower():
+            norm = name.strip().lower()
+            compact = "".join(ch for ch in norm if ch.isalnum())
+            if norm in seen or (compact and compact in seen_compact):
                 continue
-            if name.lower() not in seen:
-                seen.add(name.lower())
-                choices.append(app_commands.Choice(name=f"{name} (audit)"[:100], value=name[:100]))
-                if len(choices) >= 25:
-                    break
+            if needle and needle not in norm:
+                continue
+            seen.add(norm)
+            if compact:
+                seen_compact.add(compact)
+            choices.append(app_commands.Choice(name=f"{name} (audit)"[:100], value=name[:100]))
+            if len(choices) >= 25:
+                break
         return choices
 
-    @staff_group.command(name="add", description="Add or update a stocker in the weekly feedback roster.")
+    @tree.command(
+        name="staff",
+        description="Manage the staff roster (list, add, edit, or remove).",
+    )
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="list", value="list"),
+            app_commands.Choice(name="add", value="add"),
+            app_commands.Choice(name="edit", value="edit"),
+            app_commands.Choice(name="remove", value="remove"),
+        ]
+    )
     @app_commands.describe(
-        display_name="Name shown in feedback title (e.g. Ian, Milly)",
+        action="What to do: list, add, edit, or remove",
+        staff="Existing roster member (for edit/remove)",
+        display_name="Name shown in feedback title (for add, or rename in edit)",
         user="Discord user for @mention (optional)",
         aliases="Comma-separated transcript / Giveaway Boat usernames (e.g. damian, alwaysmars)",
-        role_title="Role label (default: Stocker)",
-    )
-    async def staff_add(
-        interaction: discord.Interaction,
-        display_name: str,
-        user: discord.User | None = None,
-        aliases: str | None = None,
-        role_title: str = "Stocker",
-    ) -> None:
-        if not is_allowed(interaction.user.id):
-            await interaction.response.send_message(_UNAUTHORIZED_MSG, ephemeral=True)
-            return
-        alias_list = parse_aliases_csv(aliases)
-        if user is not None and user.name and user.name.lower() not in {a.lower() for a in alias_list}:
-            alias_list.append(user.name)
-        member = store.upsert_staff_member(
-            display_name=display_name,
-            discord_user_id=user.id if user is not None else None,
-            aliases=alias_list,
-            role_title=role_title,
-            active=True,
-        )
-        mention_txt = f"<@{member['discord_user_id']}>" if member.get("discord_user_id") else "(no @user linked)"
-        alias_txt = ", ".join(member.get("aliases") or []) or "(none)"
-        await interaction.response.send_message(
-            f"✅ Saved **{member['display_name']}** ({member['role_title']}) | {mention_txt} | Aliases: `{alias_txt}`",
-            ephemeral=True,
-        )
-
-    @staff_group.command(name="edit", description="Edit an existing staff roster entry.")
-    @app_commands.describe(
-        staff="Existing roster member",
-        display_name="New display name",
-        user="New Discord user",
-        aliases="Replace comma-separated aliases",
-        role_title="New role title",
-        active="Set false for LOA/inactive staff",
+        role_title="Role label (default: Stocker on add)",
+        active="Set false for LOA/inactive staff (for edit)",
     )
     @app_commands.autocomplete(staff=_staff_autocomplete)
-    async def staff_edit(
+    async def slash_staff(
         interaction: discord.Interaction,
-        staff: str,
+        action: app_commands.Choice[str],
+        staff: str | None = None,
         display_name: str | None = None,
         user: discord.User | None = None,
         aliases: str | None = None,
@@ -791,77 +775,111 @@ def register_feedback_commands(
         if not is_allowed(interaction.user.id):
             await interaction.response.send_message(_UNAUTHORIZED_MSG, ephemeral=True)
             return
-        existing = store.find_staff_member(staff)
-        if existing is None:
-            await interaction.response.send_message(f"No roster member matched **{staff}**.", ephemeral=True)
-            return
-        updated = store.update_staff_member(
-            int(existing["id"]),
-            display_name=display_name,
-            discord_user_id=user.id if user is not None else None,
-            aliases=parse_aliases_csv(aliases) if aliases is not None else None,
-            role_title=role_title,
-            active=active,
-        )
-        if updated is None:
-            await interaction.response.send_message("Failed to update roster member.", ephemeral=True)
-            return
-        status = "Active" if updated.get("active") else "Inactive/LOA"
-        alias_txt = ", ".join(updated.get("aliases") or []) or "(none)"
-        await interaction.response.send_message(
-            f"✅ Updated **{updated['display_name']}** (`{status}`) | Aliases: `{alias_txt}`",
-            ephemeral=True,
-        )
 
-    @staff_group.command(name="remove", description="Remove a staff member from the roster.")
-    @app_commands.autocomplete(staff=_staff_autocomplete)
-    async def staff_remove(interaction: discord.Interaction, staff: str) -> None:
-        if not is_allowed(interaction.user.id):
-            await interaction.response.send_message(_UNAUTHORIZED_MSG, ephemeral=True)
-            return
-        existing = store.find_staff_member(staff)
-        if existing is None:
-            await interaction.response.send_message(f"No roster member matched **{staff}**.", ephemeral=True)
-            return
-        store.remove_staff_member(int(existing["id"]))
-        await interaction.response.send_message(
-            f"🗑️ Removed **{existing['display_name']}** from the roster.",
-            ephemeral=True,
-        )
+        act = action.value.lower()
+        if act == "list":
+            roster = store.list_staff_members(active_only=False)
+            if not roster:
+                await interaction.response.send_message(
+                    "Roster is empty. Add stockers with `/staff action:add display_name:...`.",
+                    ephemeral=True,
+                )
+                return
+            window = compute_cairo_week_window(tz_name=config.feedback_timezone)
+            lines: list[str] = []
+            for r in roster:
+                badge = "🟢" if r.get("active") else "⚪"
+                uid_txt = f"<@{r['discord_user_id']}>" if r.get("discord_user_id") else "(no @user)"
+                alias_txt = ", ".join(r.get("aliases") or []) or "—"
+                snap = store.get_latest_message_snapshot(
+                    window.week_key,
+                    staff_id=int(r["id"]),
+                    staff_keys=roster_entry_keys(r),
+                )
+                msg_txt = f"**{int(snap['week_count']):,}** msgs" if snap else "no msg capture"
+                lines.append(f"{badge} **{r['display_name']}** ({uid_txt}) · Aliases: `{alias_txt}` · {msg_txt}")
 
-    @staff_group.command(name="list", description="List all roster staff and this week's message snapshot status.")
-    async def staff_list(interaction: discord.Interaction) -> None:
-        if not is_allowed(interaction.user.id):
-            await interaction.response.send_message(_UNAUTHORIZED_MSG, ephemeral=True)
+            embed = discord.Embed(
+                title=f"👥 Staff Roster ({window.period_label})",
+                description=_truncate_content("\n".join(lines), 4000),
+                color=discord.Color.blurple(),
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
             return
-        roster = store.list_staff_members(active_only=False)
-        if not roster:
+
+        if act == "add":
+            if not display_name or not display_name.strip():
+                await interaction.response.send_message(
+                    "Provide `display_name` to add a staff member.", ephemeral=True
+                )
+                return
+            alias_list = parse_aliases_csv(aliases)
+            if user is not None and user.name and user.name.lower() not in {a.lower() for a in alias_list}:
+                alias_list.append(user.name)
+            member = store.upsert_staff_member(
+                display_name=display_name,
+                discord_user_id=user.id if user is not None else None,
+                aliases=alias_list,
+                role_title=role_title or "Stocker",
+                active=True if active is None else active,
+            )
+            mention_txt = f"<@{member['discord_user_id']}>" if member.get("discord_user_id") else "(no @user linked)"
+            alias_txt = ", ".join(member.get("aliases") or []) or "(none)"
             await interaction.response.send_message(
-                "Roster is empty. Add stockers with `/staff add`.", ephemeral=True
+                f"✅ Saved **{member['display_name']}** ({member['role_title']}) | {mention_txt} | Aliases: `{alias_txt}`",
+                ephemeral=True,
             )
             return
-        window = compute_cairo_week_window(tz_name=config.feedback_timezone)
-        lines: list[str] = []
-        for r in roster:
-            badge = "🟢" if r.get("active") else "⚪"
-            uid_txt = f"<@{r['discord_user_id']}>" if r.get("discord_user_id") else "(no @user)"
-            aliases = ", ".join(r.get("aliases") or []) or "—"
-            snap = store.get_latest_message_snapshot(
-                window.week_key,
-                staff_id=int(r["id"]),
-                staff_keys=roster_entry_keys(r),
+
+        if act == "edit":
+            if not staff or not staff.strip():
+                await interaction.response.send_message(
+                    "Pick `staff` to edit.", ephemeral=True
+                )
+                return
+            existing = store.find_staff_member(staff)
+            if existing is None:
+                await interaction.response.send_message(
+                    f"No roster member matched **{staff}**.", ephemeral=True
+                )
+                return
+            updated = store.update_staff_member(
+                int(existing["id"]),
+                display_name=display_name,
+                discord_user_id=user.id if user is not None else None,
+                aliases=parse_aliases_csv(aliases) if aliases is not None else None,
+                role_title=role_title,
+                active=active,
             )
-            msg_txt = f"**{int(snap['week_count']):,}** msgs" if snap else "no msg capture"
-            lines.append(f"{badge} **{r['display_name']}** ({uid_txt}) · Aliases: `{aliases}` · {msg_txt}")
+            if updated is None:
+                await interaction.response.send_message("Failed to update roster member.", ephemeral=True)
+                return
+            status = "Active" if updated.get("active") else "Inactive/LOA"
+            alias_txt = ", ".join(updated.get("aliases") or []) or "(none)"
+            await interaction.response.send_message(
+                f"✅ Updated **{updated['display_name']}** (`{status}`) | Aliases: `{alias_txt}`",
+                ephemeral=True,
+            )
+            return
 
-        embed = discord.Embed(
-            title=f"👥 Staff Roster ({window.period_label})",
-            description=_truncate_content("\n".join(lines), 4000),
-            color=discord.Color.blurple(),
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    tree.add_command(staff_group)
+        if act == "remove":
+            if not staff or not staff.strip():
+                await interaction.response.send_message(
+                    "Pick `staff` to remove.", ephemeral=True
+                )
+                return
+            existing = store.find_staff_member(staff)
+            if existing is None:
+                await interaction.response.send_message(
+                    f"No roster member matched **{staff}**.", ephemeral=True
+                )
+                return
+            store.remove_staff_member(int(existing["id"]))
+            await interaction.response.send_message(
+                f"🗑️ Removed **{existing['display_name']}** from the roster.",
+                ephemeral=True,
+            )
+            return
 
     # --- 3. /feedback-template ---
 
@@ -897,7 +915,7 @@ def register_feedback_commands(
 
     @tree.command(
         name="feedback",
-        description="Generate weekly Cairo Sat→Sat feedback with leaderboard ranking and mistake links.",
+        description="Generate weekly Sat→Sat feedback with leaderboard ranking and mistake links.",
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -1085,5 +1103,5 @@ def register_feedback_commands(
         embed.add_field(name="0 Tickets (Normal Week)", value=f"`{cfg['normal_zero_score']}`", inline=True)
         embed.add_field(name="Critical Fail Penalty", value=f"`-{format_score(cfg['critical_penalty'])}`", inline=True)
         embed.add_field(name="Minor Fail Penalty", value=f"`-{format_score(cfg['minor_penalty'])}`", inline=True)
-        embed.add_field(name="Timezone / Log Channel", value=f"`{config.feedback_timezone}` · <#{config.feedback_log_channel_id}>", inline=False)
+        embed.add_field(name="Log Channel", value=f"<#{config.feedback_log_channel_id}>", inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)

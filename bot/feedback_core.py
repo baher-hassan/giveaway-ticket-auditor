@@ -328,29 +328,32 @@ def compute_cairo_week_window(
     week_offset: int = 0,
     tz_name: str = "Africa/Cairo",
 ) -> CairoWeekWindow:
-    """Compute the Saturday->Saturday Cairo week window covering `[prev Sun 00:00, Sun 00:00)`.
+    """Compute the Sunday->Saturday weekly window covering `[Sun 00:00, next Sun 00:00)`.
 
-    On Saturday 23:30 Cairo or Sunday 00:14 Cairo (before Giveaway Boat ~2 AM reset),
-    `week_offset=0` targets that ending Saturday's completed week.
+    The active week rolls over at Sunday 02:00 AM local time so Saturday night and
+    Sunday 00:00–01:59 AM still target the ending Saturday's week (e.g. `20/12 - 26/12`),
+    then automatically roll to `27/12 - 02/01` at Sunday 02:00 AM.
     """
     tz = ZoneInfo(tz_name)
     ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     local_now = ref.astimezone(tz)
 
-    # Monday=0 .. Saturday=5 .. Sunday=6
-    days_since_saturday = (local_now.weekday() - 5) % 7
-    end_sat = local_now.date() - timedelta(days=days_since_saturday) + timedelta(days=7 * int(week_offset))
-    start_sat = end_sat - timedelta(days=7)
+    # Shift back 2 hours so Sunday 00:00-01:59 stays in the ending Saturday's week.
+    effective_date = (local_now - timedelta(hours=2)).date()
+    # Python weekday: Mon=0 .. Sat=5 .. Sun=6 -> days_since_sunday: Sun=0 .. Sat=6
+    days_since_sunday = (effective_date.weekday() + 1) % 7
+    start_sun = effective_date - timedelta(days=days_since_sunday) + timedelta(days=7 * int(week_offset))
+    end_sat = start_sun + timedelta(days=6)
 
-    window_start_local = datetime(start_sat.year, start_sat.month, start_sat.day, 0, 0, 0, tzinfo=tz) + timedelta(days=1)
-    window_end_local = datetime(end_sat.year, end_sat.month, end_sat.day, 0, 0, 0, tzinfo=tz) + timedelta(days=1)
+    window_start_local = datetime(start_sun.year, start_sun.month, start_sun.day, 0, 0, 0, tzinfo=tz)
+    window_end_local = window_start_local + timedelta(days=7)
     next_fb_local = window_end_local + timedelta(days=7)
 
     return CairoWeekWindow(
         week_key=end_sat.strftime("%Y-%m-%d"),
-        start_sat_date=start_sat,
+        start_sat_date=start_sun,
         end_sat_date=end_sat,
-        period_label=f"{start_sat:%d/%m} - {end_sat:%d/%m}",
+        period_label=f"{start_sun:%d/%m} - {end_sat:%d/%m}",
         start_utc_iso=window_start_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         end_utc_iso=window_end_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         next_feedback_unix=int(next_fb_local.timestamp()),
@@ -726,9 +729,9 @@ def _replace_score_token(after_colon: str, placeholder: str) -> tuple[str, bool]
 
 
 def _replace_count_and_score(after_colon: str, count_ph: str, score_ph: str) -> tuple[str, bool]:
-    """Replace `<count> <sep> <score>/10` preserving the separator (`▸`, `-`, `—`, etc.)."""
+    """Replace `<count> <sep> <score>/10` preserving text, Unicode, or custom emoji separators."""
     pat = re.compile(
-        r"((?:~\s*)?[\d,]+(?:\s*\+?)?|\?)\s*([▸►➤➔\-–—|/]+)\s*(\d+(?:\.\d+)?\s*/\s*10|N/A)",
+        r"((?:~\s*)?[\d,]+(?:\s*\+?)?|\?)\s*(<a?:[A-Za-z0-9_]+:\d+>|:[A-Za-z0-9_]+:|[▸►➤➔\-–—|/]+)\s*(\d+(?:\.\d+)?\s*/\s*10|N/A|\{messages_score\}/10|\{tickets_score\}/10)",
         re.IGNORECASE,
     )
     m = pat.search(after_colon)
