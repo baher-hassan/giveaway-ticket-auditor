@@ -656,17 +656,8 @@ def build_weekly_leaderboard(
                 by_key[stats.key] = stats
                 entries.append(stats)
         else:
-            norm = normalize_staff_key(primary_name)
-            if norm not in by_key:
-                stats = StaffWeeklyStats(
-                    staff_id=None,
-                    key=norm,
-                    display_name=primary_name,
-                    is_ad_hoc=True,
-                )
-                by_key[norm] = stats
-                entries.append(stats)
-            stats = by_key[norm]
+            # Skip non-roster staff so only manually added roster members appear.
+            continue
 
         crit_cnt = int(audit.get("critical_fails") or 0)
         minor_cnt = int(audit.get("minor_fails") or 0)

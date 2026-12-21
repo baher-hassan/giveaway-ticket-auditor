@@ -695,7 +695,262 @@ def register_feedback_commands(
         lines.append(f"• {roster_note}")
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
-    # --- 2. /staff Roster Command (single consolidated command) ---
+    # --- 2. /staff Roster Panel (single parameterless command with sleek buttons) ---
+
+    def _build_roster_embed(*, status_note: str | None = None) -> discord.Embed:
+        roster = store.list_staff_members(active_only=False)
+        window = compute_cairo_week_window(tz_name=config.feedback_timezone)
+        active_cnt = sum(1 for r in roster if r.get("active", True))
+        lines: list[str] = []
+        for r in roster:
+            badge = "🟢" if r.get("active") else "⚪"
+            uid_txt = f"<@{r['discord_user_id']}>" if r.get("discord_user_id") else "no @user"
+            alias_txt = ", ".join(r.get("aliases") or []) or "—"
+            snap = store.get_latest_message_snapshot(
+                window.week_key,
+                staff_id=int(r["id"]),
+                staff_keys=roster_entry_keys(r),
+            )
+            msg_txt = f"**{int(snap['week_count']):,}** msgs" if snap else "no capture"
+            lines.append(f"{badge} **{r['display_name']}** · {uid_txt} · `{alias_txt}` · {msg_txt}")
+
+        desc = _truncate_content("\n".join(lines), 3800) if lines else "No staff yet. Click **Add Staff** to get started."
+        if status_note:
+            desc = f"{status_note}\n\n{desc}"
+        embed = discord.Embed(
+            title=f"👥 Staff Roster · {window.period_label}",
+            description=desc,
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text=f"{active_cnt} active · {len(roster)} total")
+        return embed
+
+    class _AddStaffModal(discord.ui.Modal, title="Add Staff Member"):
+        display_name_input = discord.ui.TextInput(
+            label="Display Name (shown in feedback title)",
+            max_length=60,
+            required=True,
+        )
+        aliases_input = discord.ui.TextInput(
+            label="Aliases (comma-separated usernames)",
+            max_length=200,
+            required=False,
+        )
+        role_title_input = discord.ui.TextInput(
+            label="Role Title",
+            max_length=40,
+            required=False,
+            default="Stocker",
+        )
+
+        def __init__(self, panel_view: "StaffRosterView", selected_user: discord.User | discord.Member) -> None:
+            super().__init__()
+            self._panel_view = panel_view
+            self._selected_user = selected_user
+            self.display_name_input.default = (getattr(selected_user, "display_name", None) or selected_user.name)[:60]
+            self.aliases_input.default = selected_user.name[:200]
+
+        async def on_submit(self, interaction: discord.Interaction) -> None:
+            alias_list = parse_aliases_csv(str(self.aliases_input.value))
+            if self._selected_user.name and self._selected_user.name.lower() not in {a.lower() for a in alias_list}:
+                alias_list.append(self._selected_user.name)
+            member = store.upsert_staff_member(
+                display_name=str(self.display_name_input.value),
+                discord_user_id=int(self._selected_user.id),
+                aliases=alias_list,
+                role_title=str(self.role_title_input.value).strip() or "Stocker",
+                active=True,
+            )
+            self._panel_view.show_main()
+            await interaction.response.edit_message(
+                embed=_build_roster_embed(status_note=f"✅ Added **{member['display_name']}** (<@{self._selected_user.id}>)."),
+                view=self._panel_view,
+            )
+
+    class _EditStaffModal(discord.ui.Modal, title="Edit Staff Member"):
+        display_name_input = discord.ui.TextInput(
+            label="Display Name",
+            max_length=60,
+            required=True,
+        )
+        aliases_input = discord.ui.TextInput(
+            label="Aliases (comma-separated usernames)",
+            max_length=200,
+            required=False,
+        )
+        role_title_input = discord.ui.TextInput(
+            label="Role Title",
+            max_length=40,
+            required=False,
+        )
+        active_input = discord.ui.TextInput(
+            label="Active? (yes / no)",
+            max_length=10,
+            required=True,
+        )
+
+        def __init__(self, panel_view: "StaffRosterView", member: dict[str, Any]) -> None:
+            super().__init__()
+            self._panel_view = panel_view
+            self._member_id = int(member["id"])
+            self.display_name_input.default = str(member.get("display_name") or "")[:60]
+            self.aliases_input.default = ", ".join(member.get("aliases") or [])[:200]
+            self.role_title_input.default = str(member.get("role_title") or "Stocker")[:40]
+            self.active_input.default = "yes" if member.get("active", True) else "no"
+
+        async def on_submit(self, interaction: discord.Interaction) -> None:
+            active_raw = str(self.active_input.value).strip().lower()
+            is_active = active_raw not in {"no", "false", "0", "n", "loa", "inactive"}
+            updated = store.update_staff_member(
+                self._member_id,
+                display_name=str(self.display_name_input.value),
+                aliases=parse_aliases_csv(str(self.aliases_input.value)),
+                role_title=str(self.role_title_input.value).strip() or "Stocker",
+                active=is_active,
+            )
+            self._panel_view.show_main()
+            note = (
+                f"✅ Updated **{updated['display_name']}** (`{'Active' if updated.get('active') else 'Inactive/LOA'}`)."
+                if updated
+                else "⚠️ Member not found."
+            )
+            await interaction.response.edit_message(
+                embed=_build_roster_embed(status_note=note),
+                view=self._panel_view,
+            )
+
+    class StaffRosterView(discord.ui.View):
+        """Sleek button-driven staff roster manager."""
+
+        def __init__(self, *, owner_id: int) -> None:
+            super().__init__(timeout=900)
+            self.owner_id = owner_id
+            self.show_main()
+
+        async def interaction_check(self, interaction: discord.Interaction) -> bool:
+            if interaction.user.id != self.owner_id:
+                await interaction.response.send_message(
+                    "Only the reviewer who opened `/staff` can use these buttons.", ephemeral=True
+                )
+                return False
+            return True
+
+        def show_main(self) -> None:
+            self.clear_items()
+            has_roster = bool(store.list_staff_members(active_only=False))
+
+            add_btn = discord.ui.Button(label="Add Staff", style=discord.ButtonStyle.success, row=0)
+            add_btn.callback = self._on_add_click
+
+            edit_btn = discord.ui.Button(label="Edit", style=discord.ButtonStyle.primary, disabled=not has_roster, row=0)
+            edit_btn.callback = self._on_edit_click
+
+            remove_btn = discord.ui.Button(label="Remove", style=discord.ButtonStyle.danger, disabled=not has_roster, row=0)
+            remove_btn.callback = self._on_remove_click
+
+            self.add_item(add_btn)
+            self.add_item(edit_btn)
+            self.add_item(remove_btn)
+
+        def _add_back_button(self) -> None:
+            back_btn = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary, row=1)
+            back_btn.callback = self._on_back
+            self.add_item(back_btn)
+
+        async def _on_back(self, interaction: discord.Interaction) -> None:
+            self.show_main()
+            await interaction.response.edit_message(embed=_build_roster_embed(), view=self)
+
+        async def _on_add_click(self, interaction: discord.Interaction) -> None:
+            self.clear_items()
+            user_select = discord.ui.UserSelect(
+                placeholder="Select the Discord user to add...",
+                min_values=1,
+                max_values=1,
+                row=0,
+            )
+
+            async def _on_user_picked(pick_ix: discord.Interaction) -> None:
+                selected = user_select.values[0]
+                await pick_ix.response.send_modal(_AddStaffModal(self, selected))
+
+            user_select.callback = _on_user_picked
+            self.add_item(user_select)
+            self._add_back_button()
+            await interaction.response.edit_message(
+                embed=_build_roster_embed(status_note="Select a Discord user to add to the roster:"),
+                view=self,
+            )
+
+        async def _on_edit_click(self, interaction: discord.Interaction) -> None:
+            roster = store.list_staff_members(active_only=False)[:25]
+            if not roster:
+                self.show_main()
+                await interaction.response.edit_message(embed=_build_roster_embed(), view=self)
+                return
+            self.clear_items()
+            options = [
+                discord.SelectOption(
+                    label=str(r["display_name"])[:100],
+                    description=(", ".join(r.get("aliases") or []) or str(r.get("role_title") or "Stocker"))[:100],
+                    value=str(r["id"]),
+                    emoji="🟢" if r.get("active", True) else "⚪",
+                )
+                for r in roster
+            ]
+            member_select = discord.ui.Select(placeholder="Choose a staff member to edit...", options=options, row=0)
+
+            async def _on_member_picked(pick_ix: discord.Interaction) -> None:
+                member = store.get_staff_member(int(member_select.values[0]))
+                if member is None:
+                    self.show_main()
+                    await pick_ix.response.edit_message(embed=_build_roster_embed(status_note="⚠️ Member not found."), view=self)
+                    return
+                await pick_ix.response.send_modal(_EditStaffModal(self, member))
+
+            member_select.callback = _on_member_picked
+            self.add_item(member_select)
+            self._add_back_button()
+            await interaction.response.edit_message(
+                embed=_build_roster_embed(status_note="Choose a staff member to edit:"),
+                view=self,
+            )
+
+        async def _on_remove_click(self, interaction: discord.Interaction) -> None:
+            roster = store.list_staff_members(active_only=False)[:25]
+            if not roster:
+                self.show_main()
+                await interaction.response.edit_message(embed=_build_roster_embed(), view=self)
+                return
+            self.clear_items()
+            options = [
+                discord.SelectOption(
+                    label=str(r["display_name"])[:100],
+                    description=(", ".join(r.get("aliases") or []) or "Remove from roster")[:100],
+                    value=str(r["id"]),
+                    emoji="🗑️",
+                )
+                for r in roster
+            ]
+            member_select = discord.ui.Select(placeholder="Choose a staff member to remove...", options=options, row=0)
+
+            async def _on_member_picked(pick_ix: discord.Interaction) -> None:
+                member = store.get_staff_member(int(member_select.values[0]))
+                if member is not None:
+                    store.remove_staff_member(int(member["id"]))
+                    note = f"🗑️ Removed **{member['display_name']}**."
+                else:
+                    note = "⚠️ Member not found."
+                self.show_main()
+                await pick_ix.response.edit_message(embed=_build_roster_embed(status_note=note), view=self)
+
+            member_select.callback = _on_member_picked
+            self.add_item(member_select)
+            self._add_back_button()
+            await interaction.response.edit_message(
+                embed=_build_roster_embed(status_note="Choose a staff member to remove:"),
+                view=self,
+            )
 
     async def _staff_autocomplete(
         _interaction: discord.Interaction,
@@ -703,183 +958,33 @@ def register_feedback_commands(
     ) -> list[app_commands.Choice[str]]:
         needle = current.strip().lower()
         choices: list[app_commands.Choice[str]] = []
-        seen: set[str] = set()
-        seen_compact: set[str] = set()
         for r in store.list_staff_members(active_only=False):
             name = str(r["display_name"])
-            all_keys = roster_entry_keys(r)
-            for k in all_keys:
-                seen.add(k)
-                compact = "".join(ch for ch in k if ch.isalnum())
-                if compact:
-                    seen_compact.add(compact)
-            seen.add(name.lower())
             status = "" if r.get("active", True) else " (inactive)"
             aliases = ", ".join(r.get("aliases") or [])
             label = f"{name}{status}" + (f" [{aliases}]" if aliases else "")
             if needle and needle not in label.lower():
                 continue
-            if len(choices) < 25:
-                choices.append(app_commands.Choice(name=label[:100], value=name[:100]))
-                if len(choices) >= 25:
-                    return choices
-        for name in store.list_recent_primary_staff_names(limit=25):
-            norm = name.strip().lower()
-            compact = "".join(ch for ch in norm if ch.isalnum())
-            if norm in seen or (compact and compact in seen_compact):
-                continue
-            if needle and needle not in norm:
-                continue
-            seen.add(norm)
-            if compact:
-                seen_compact.add(compact)
-            choices.append(app_commands.Choice(name=f"{name} (audit)"[:100], value=name[:100]))
+            choices.append(app_commands.Choice(name=label[:100], value=name[:100]))
             if len(choices) >= 25:
                 break
         return choices
 
     @tree.command(
         name="staff",
-        description="Manage the staff roster (list, add, edit, or remove).",
+        description="View and manage the staff roster.",
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.choices(
-        action=[
-            app_commands.Choice(name="list", value="list"),
-            app_commands.Choice(name="add", value="add"),
-            app_commands.Choice(name="edit", value="edit"),
-            app_commands.Choice(name="remove", value="remove"),
-        ]
-    )
-    @app_commands.describe(
-        action="What to do: list, add, edit, or remove",
-        staff="Existing roster member (for edit/remove)",
-        display_name="Name shown in feedback title (for add, or rename in edit)",
-        user="Discord user for @mention (optional)",
-        aliases="Comma-separated transcript / Giveaway Boat usernames (e.g. damian, alwaysmars)",
-        role_title="Role label (default: Stocker on add)",
-        active="Set false for LOA/inactive staff (for edit)",
-    )
-    @app_commands.autocomplete(staff=_staff_autocomplete)
-    async def slash_staff(
-        interaction: discord.Interaction,
-        action: app_commands.Choice[str],
-        staff: str | None = None,
-        display_name: str | None = None,
-        user: discord.User | None = None,
-        aliases: str | None = None,
-        role_title: str | None = None,
-        active: bool | None = None,
-    ) -> None:
+    async def slash_staff(interaction: discord.Interaction) -> None:
         if not is_allowed(interaction.user.id):
             await interaction.response.send_message(_UNAUTHORIZED_MSG, ephemeral=True)
             return
-
-        act = action.value.lower()
-        if act == "list":
-            roster = store.list_staff_members(active_only=False)
-            if not roster:
-                await interaction.response.send_message(
-                    "Roster is empty. Add stockers with `/staff action:add display_name:...`.",
-                    ephemeral=True,
-                )
-                return
-            window = compute_cairo_week_window(tz_name=config.feedback_timezone)
-            lines: list[str] = []
-            for r in roster:
-                badge = "🟢" if r.get("active") else "⚪"
-                uid_txt = f"<@{r['discord_user_id']}>" if r.get("discord_user_id") else "(no @user)"
-                alias_txt = ", ".join(r.get("aliases") or []) or "—"
-                snap = store.get_latest_message_snapshot(
-                    window.week_key,
-                    staff_id=int(r["id"]),
-                    staff_keys=roster_entry_keys(r),
-                )
-                msg_txt = f"**{int(snap['week_count']):,}** msgs" if snap else "no msg capture"
-                lines.append(f"{badge} **{r['display_name']}** ({uid_txt}) · Aliases: `{alias_txt}` · {msg_txt}")
-
-            embed = discord.Embed(
-                title=f"👥 Staff Roster ({window.period_label})",
-                description=_truncate_content("\n".join(lines), 4000),
-                color=discord.Color.blurple(),
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            return
-
-        if act == "add":
-            if not display_name or not display_name.strip():
-                await interaction.response.send_message(
-                    "Provide `display_name` to add a staff member.", ephemeral=True
-                )
-                return
-            alias_list = parse_aliases_csv(aliases)
-            if user is not None and user.name and user.name.lower() not in {a.lower() for a in alias_list}:
-                alias_list.append(user.name)
-            member = store.upsert_staff_member(
-                display_name=display_name,
-                discord_user_id=user.id if user is not None else None,
-                aliases=alias_list,
-                role_title=role_title or "Stocker",
-                active=True if active is None else active,
-            )
-            mention_txt = f"<@{member['discord_user_id']}>" if member.get("discord_user_id") else "(no @user linked)"
-            alias_txt = ", ".join(member.get("aliases") or []) or "(none)"
-            await interaction.response.send_message(
-                f"✅ Saved **{member['display_name']}** ({member['role_title']}) | {mention_txt} | Aliases: `{alias_txt}`",
-                ephemeral=True,
-            )
-            return
-
-        if act == "edit":
-            if not staff or not staff.strip():
-                await interaction.response.send_message(
-                    "Pick `staff` to edit.", ephemeral=True
-                )
-                return
-            existing = store.find_staff_member(staff)
-            if existing is None:
-                await interaction.response.send_message(
-                    f"No roster member matched **{staff}**.", ephemeral=True
-                )
-                return
-            updated = store.update_staff_member(
-                int(existing["id"]),
-                display_name=display_name,
-                discord_user_id=user.id if user is not None else None,
-                aliases=parse_aliases_csv(aliases) if aliases is not None else None,
-                role_title=role_title,
-                active=active,
-            )
-            if updated is None:
-                await interaction.response.send_message("Failed to update roster member.", ephemeral=True)
-                return
-            status = "Active" if updated.get("active") else "Inactive/LOA"
-            alias_txt = ", ".join(updated.get("aliases") or []) or "(none)"
-            await interaction.response.send_message(
-                f"✅ Updated **{updated['display_name']}** (`{status}`) | Aliases: `{alias_txt}`",
-                ephemeral=True,
-            )
-            return
-
-        if act == "remove":
-            if not staff or not staff.strip():
-                await interaction.response.send_message(
-                    "Pick `staff` to remove.", ephemeral=True
-                )
-                return
-            existing = store.find_staff_member(staff)
-            if existing is None:
-                await interaction.response.send_message(
-                    f"No roster member matched **{staff}**.", ephemeral=True
-                )
-                return
-            store.remove_staff_member(int(existing["id"]))
-            await interaction.response.send_message(
-                f"🗑️ Removed **{existing['display_name']}** from the roster.",
-                ephemeral=True,
-            )
-            return
+        await interaction.response.send_message(
+            embed=_build_roster_embed(),
+            view=StaffRosterView(owner_id=interaction.user.id),
+            ephemeral=True,
+        )
 
     # --- 3. /feedback-template ---
 

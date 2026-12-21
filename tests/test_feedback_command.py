@@ -247,14 +247,18 @@ class TestLeaderboardAndAttribution(unittest.TestCase):
             for i in range(1, 7)
         ]
         # 3 tickets total across 6 active staff -> low-volume week; 3 tied at 1 ticket get 10/10, 3 at 0 get 7/10
+        # Include a non-roster staff audit ("tqshh") — must be completely ignored!
         audits = [
             {"channel_id": str(i), "staff_json": json.dumps([f"Staff{i}"]), "critical_fails": 0, "minor_fails": 0}
             for i in (1, 2, 3)
+        ] + [
+            {"channel_id": "99", "staff_json": json.dumps(["tqshh"]), "critical_fails": 1, "minor_fails": 0}
         ]
         lb = build_weekly_leaderboard(audits=audits, roster=roster)
         self.assertTrue(lb.is_low_volume)
         self.assertEqual(lb.total_tickets, 3)
         self.assertEqual(lb.active_staff_count, 6)
+        self.assertIsNone(lb.find_entry(staff_key="tqshh"))
         for i in (1, 2, 3):
             e = lb.find_entry(staff_id=i)
             assert e is not None
@@ -486,13 +490,15 @@ class TestCommandRegistrationAndLogging(unittest.TestCase):
         self.assertTrue({"Capture Messages", "staff", "feedback-template", "feedback", "feedback-config"}.issubset(names))
         staff_cmd = tree.get_command("staff")
         self.assertIsInstance(staff_cmd, app_commands.Command)
+        assert staff_cmd is not None
+        self.assertEqual(len(staff_cmd._params), 0)
         fb_cmd = tree.get_command("feedback")
         assert fb_cmd is not None
         self.assertNotIn("cairo", fb_cmd.description.lower())
         digest = compute_command_tree_hash(tree, 123)
         self.assertEqual(len(digest), 64)
 
-        # Verify autocomplete deduplicates aliases already present in roster
+        # Verify autocomplete returns ONLY roster members (no "(audit)" entries like tqshh)
         async def _check_autocomplete() -> None:
             store.upsert_staff_member(display_name="Vani", aliases=["vaniax"])
             store.upsert_staff_member(display_name="Mars", aliases=["alwaysmars"])
@@ -513,9 +519,8 @@ class TestCommandRegistrationAndLogging(unittest.TestCase):
             ac_cb = fb_cmd._params["staff"].autocomplete  # type: ignore[attr-defined]
             choices = await ac_cb(MagicMock(), "")
             labels = [c.name for c in choices]
-            self.assertFalse(any(lbl == "vaniax (audit)" for lbl in labels), labels)
-            self.assertFalse(any(lbl == "alwaysmars (audit)" for lbl in labels), labels)
-            self.assertTrue(any(lbl == "tqshh (audit)" for lbl in labels), labels)
+            self.assertEqual(sorted(labels), ["Mars [alwaysmars]", "Vani [vaniax]"])
+            self.assertFalse(any("tqshh" in lbl.lower() for lbl in labels), labels)
 
         asyncio.run(_check_autocomplete())
         store.close()
