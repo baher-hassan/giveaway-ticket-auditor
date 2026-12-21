@@ -9,7 +9,7 @@ description: >-
 
 # Audit Giveaway Tickets (`tickettool.xyz` + `elvebredd.com`)
 
-Follow this exact runbook whenever auditing Ticket Tool giveaway/drop support tickets. Always run Python commands from `c:\Projects\giveaway-ticket-auditor` using `py` (Python 3.13 stdlib only).
+Follow this exact runbook whenever auditing Ticket Tool giveaway/drop support tickets. Always run Python commands from `c:\Projects\ennard` using `py` (Python 3.13 stdlib only).
 
 ---
 

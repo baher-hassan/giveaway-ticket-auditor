@@ -20,7 +20,7 @@ from bot.auth_login import inspect_auth_state
 from bot.browser_manager import BrowserManager
 from bot.config import BotConfig
 from bot.discord_bot import (
-    TicketAuditorBot,
+    EnnardBot,
     compute_command_tree_hash,
     extract_ticket_sources_from_message,
     extract_urls_from_text,
@@ -806,7 +806,7 @@ class TestHostingReadiness(unittest.TestCase):
                     cookie_expiry_warn_hours=48.0,
                     backup_retention_days=7,
                 )
-                bot = TicketAuditorBot(cfg)
+                bot = EnnardBot(cfg)
                 try:
                     bot.store.initialize()
 
@@ -1299,7 +1299,7 @@ class TestHostingReadiness(unittest.TestCase):
                     log_level="WARNING",
                     queue_concurrency=2,
                 )
-                bot = TicketAuditorBot(cfg)
+                bot = EnnardBot(cfg)
                 sync_calls: list[int | None] = []
                 cleared_guilds: list[int] = []
                 copied_guilds: list[int] = []
@@ -2277,7 +2277,7 @@ class TestHostingReadiness(unittest.TestCase):
                     price_bridge_enabled=True,
                     price_bridge_token="test-bridge-token",
                 )
-                bot = TicketAuditorBot(cfg)
+                bot = EnnardBot(cfg)
                 bot.store.initialize()
                 try:
                     enq = bot.store.enqueue_price_requests(
@@ -2822,7 +2822,7 @@ class TestHostingReadiness(unittest.TestCase):
         from datetime import datetime, timedelta, timezone
         from unittest.mock import AsyncMock
 
-        from bot.discord_bot import TicketAuditorBot, ValueSuggestionView
+        from bot.discord_bot import EnnardBot, ValueSuggestionView
         from bot.embeds import build_value_embed
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2967,7 +2967,7 @@ class TestHostingReadiness(unittest.TestCase):
                 # 4. Command registered & Suggestion button posts public embed
                 async def _test_discord_ui() -> None:
                     cfg = _make_test_config(tmp_path)
-                    bot = TicketAuditorBot(cfg)
+                    bot = EnnardBot(cfg)
                     bot.store = store
                     val_cmd = bot.tree.get_command("value")
                     self.assertIsNotNone(val_cmd)

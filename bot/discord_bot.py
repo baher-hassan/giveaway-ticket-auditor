@@ -450,7 +450,7 @@ class ValueSuggestionView(discord.ui.View):
                 self.add_item(_ValueSuggestionButton(item_name=cleaned, row=0))
 
 
-class TicketAuditorBot(discord.Client):
+class EnnardBot(discord.Client):
     """Discord bot orchestrating background audit jobs, User-App commands, and private server logs."""
 
     def __init__(self, config: BotConfig) -> None:
@@ -586,7 +586,7 @@ class TicketAuditorBot(discord.Client):
             self._maintenance_loop(), name="bot-maintenance-loop"
         )
         self._wake_event.set()
-        logger.info("TicketAuditorBot setup complete (queue_concurrency=%d).", worker_count)
+        logger.info("EnnardBot setup complete (queue_concurrency=%d).", worker_count)
 
     async def close(self) -> None:
         all_tasks: list[asyncio.Task[None]] = []
@@ -1839,7 +1839,7 @@ class TicketAuditorBot(discord.Client):
 
 
 async def _run_bot_async(config: BotConfig) -> None:
-    bot = TicketAuditorBot(config)
+    bot = EnnardBot(config)
     loop = asyncio.get_running_loop()
     stop_started = False
 
@@ -1848,7 +1848,7 @@ async def _run_bot_async(config: BotConfig) -> None:
         if stop_started:
             return
         stop_started = True
-        logger.info("Received %s — shutting down TicketAuditorBot gracefully...", sig_name)
+        logger.info("Received %s — shutting down EnnardBot gracefully...", sig_name)
         loop.create_task(bot.close())
 
     for sig in (signal.SIGTERM, signal.SIGINT):
