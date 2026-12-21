@@ -22,6 +22,7 @@ from bot.auth_login import inspect_auth_state
 from bot.browser_manager import BrowserManager
 from bot.config import BotConfig, load_config
 from bot.dm_command import register_dm_command
+from bot.feedback_command import register_feedback_commands
 from bot.elvebredd_client import ElvebreddClient, ElvebreddPricePendingError
 from bot.embeds import (
     build_ephemeral_summary,
@@ -466,6 +467,8 @@ class TicketAuditorBot(discord.Client):
             audit_index_path=config.audit_index_path,
             elvebredd_cache_path=config.elvebredd_cache_path,
             persistent_connection=True,
+            transcript_tz_id=config.playwright_timezone_id,
+            transcript_tz_offset_hours=config.local_timezone_offset_hours,
         )
         self.browser_manager = BrowserManager(config)
         self.fetcher = TicketFetcher(self.browser_manager)
@@ -636,6 +639,19 @@ class TicketAuditorBot(discord.Client):
                 ch = await self.fetch_channel(self.config.audit_log_channel_id)
             except Exception as exc:
                 logger.error("Could not fetch AUDIT_LOG_CHANNEL_ID=%s: %s", self.config.audit_log_channel_id, exc)
+                return None
+        return ch if isinstance(ch, discord.abc.Messageable) else None
+
+    async def _get_feedback_log_channel(self) -> discord.abc.Messageable | None:
+        cid = int(self.config.feedback_log_channel_id or 0)
+        if cid <= 0:
+            return None
+        ch = self.get_channel(cid)
+        if ch is None:
+            try:
+                ch = await self.fetch_channel(cid)
+            except Exception as exc:
+                logger.error("Could not fetch FEEDBACK_LOG_CHANNEL_ID=%s: %s", cid, exc)
                 return None
         return ch if isinstance(ch, discord.abc.Messageable) else None
 
@@ -1778,6 +1794,14 @@ class TicketAuditorBot(discord.Client):
             is_allowed=self._is_allowed,
             get_log_channel=self._get_log_channel,
             set_meta=self.store.set_meta,
+        )
+        register_feedback_commands(
+            self.tree,
+            store=self.store,
+            config=self.config,
+            llm=self.llm,
+            is_allowed=self._is_allowed,
+            get_feedback_log_channel=self._get_feedback_log_channel,
         )
 
     async def _finalize_batch_report(

@@ -12,6 +12,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from bot.feedback_core import (
+    match_staff_to_roster,
+    normalize_staff_key,
+    parse_aliases_csv,
+    parse_transcript_timestamp_to_utc,
+)
 from bot.item_matcher import (
     CURATED_ITEM_ALIASES,
     evaluate_candidates,
@@ -125,6 +131,61 @@ CREATE TABLE IF NOT EXISTS item_aliases (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS staff_roster (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    discord_user_id INTEGER UNIQUE,
+    display_name TEXT NOT NULL,
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    role_title TEXT NOT NULL DEFAULT 'Stocker',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS staff_message_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    staff_id INTEGER,
+    staff_key TEXT NOT NULL,
+    staff_display TEXT NOT NULL,
+    week_key TEXT NOT NULL,
+    today_count INTEGER,
+    week_count INTEGER NOT NULL,
+    month_count INTEGER,
+    total_count INTEGER,
+    source_message_id INTEGER,
+    captured_by INTEGER NOT NULL DEFAULT 0,
+    captured_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_msg_snapshots_week_staff
+    ON staff_message_snapshots (week_key, staff_key, captured_at DESC);
+
+CREATE TABLE IF NOT EXISTS reviewer_templates (
+    user_id INTEGER PRIMARY KEY,
+    template_text TEXT NOT NULL,
+    sample_source TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feedback_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    staff_id INTEGER,
+    staff_display TEXT NOT NULL,
+    week_key TEXT NOT NULL,
+    period_label TEXT NOT NULL,
+    week_messages INTEGER,
+    ticket_count INTEGER NOT NULL DEFAULT 0,
+    critical_fails INTEGER NOT NULL DEFAULT 0,
+    minor_fails INTEGER NOT NULL DEFAULT 0,
+    rendered_text TEXT NOT NULL,
+    created_by INTEGER NOT NULL DEFAULT 0,
+    log_message_id INTEGER,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_feedback_history_week
+    ON feedback_history (week_key, created_at DESC);
 """
 
 _PRICE_REQUEST_EXTRA_COLS: tuple[tuple[str, str], ...] = (
@@ -185,11 +246,15 @@ class AuditStore:
         elvebredd_cache_path: Path,
         *,
         persistent_connection: bool = False,
+        transcript_tz_id: str | None = None,
+        transcript_tz_offset_hours: float | None = None,
     ) -> None:
         self.db_path = db_path
         self.audit_index_path = audit_index_path
         self.elvebredd_cache_path = elvebredd_cache_path
         self._persistent_connection = bool(persistent_connection)
+        self._transcript_tz_id = transcript_tz_id
+        self._transcript_tz_offset_hours = transcript_tz_offset_hours
         self._conn: sqlite3.Connection | None = None
         self._lock = threading.RLock()
         self._catalog_names_cache: dict[tuple[str, str], list[dict[str, str]]] | None = None
@@ -276,6 +341,59 @@ class AuditStore:
             self._catalog_names_cache = None
             self._all_item_names_cache = None
             self._catalog_meta_cache = None
+
+            # Additive columns on `audits` for weekly Cairo feedback queries
+            audit_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(audits)").fetchall()
+            }
+            if "ticket_closed_at" not in audit_cols:
+                conn.execute("ALTER TABLE audits ADD COLUMN ticket_closed_at TEXT")
+            if "posted_link" not in audit_cols:
+                conn.execute("ALTER TABLE audits ADD COLUMN posted_link TEXT")
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_audits_closed_at
+                    ON audits (ticket_closed_at)
+                """
+            )
+            missing_closed = conn.execute(
+                """
+                SELECT channel_id, json_path, posted_link
+                FROM audits
+                WHERE ticket_closed_at IS NULL AND json_path IS NOT NULL AND json_path != ''
+                """
+            ).fetchall()
+            backfill_updates: list[tuple[str | None, str | None, str]] = []
+            for mrow in missing_closed:
+                jpath = Path(str(mrow["json_path"]))
+                if not jpath.is_absolute():
+                    jpath = (self.db_path.parent.parent / jpath).resolve()
+                if not jpath.exists():
+                    continue
+                try:
+                    rec = json.loads(jpath.read_text(encoding="utf-8"))
+                    tkt = rec.get("ticket") or {}
+                    closed_utc = parse_transcript_timestamp_to_utc(
+                        tkt.get("closed_at"),
+                        tz_id=self._transcript_tz_id,
+                        tz_offset_hours=self._transcript_tz_offset_hours,
+                    )
+                    plink = (mrow["posted_link"] or tkt.get("posted_link") or "").strip() or None
+                    if closed_utc or plink:
+                        backfill_updates.append((closed_utc, plink, str(mrow["channel_id"])))
+                except Exception:
+                    continue
+            if backfill_updates:
+                conn.executemany(
+                    """
+                    UPDATE audits
+                    SET ticket_closed_at = COALESCE(?, ticket_closed_at),
+                        posted_link = COALESCE(?, posted_link)
+                    WHERE channel_id = ?
+                    """,
+                    backfill_updates,
+                )
         self.sync_from_stage1_files()
 
     def sync_from_stage1_files(self) -> dict[str, int]:
@@ -415,6 +533,12 @@ class AuditStore:
         verdict = record["verdict"]
         now_iso = audit_tools.utc_now_iso()
         staff_names = [s["username"] for s in (ticket.get("staff") or []) if isinstance(s, dict)]
+        ticket_closed_at = parse_transcript_timestamp_to_utc(
+            ticket.get("closed_at"),
+            tz_id=self._transcript_tz_id,
+            tz_offset_hours=self._transcript_tz_offset_hours,
+        )
+        posted_link = (str(ticket.get("posted_link") or "").strip()) or None
 
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -423,8 +547,8 @@ class AuditStore:
                     channel_id, url, slug, verdict, staff_json,
                     critical_fails, minor_fails, discord_message_id, discord_thread_id,
                     tokens_in, tokens_out, latency_ms, model_used, json_path,
-                    audited_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ticket_closed_at, posted_link, audited_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(channel_id) DO UPDATE SET
                     url = excluded.url,
                     slug = excluded.slug,
@@ -439,6 +563,8 @@ class AuditStore:
                     latency_ms = excluded.latency_ms,
                     model_used = excluded.model_used,
                     json_path = excluded.json_path,
+                    ticket_closed_at = COALESCE(excluded.ticket_closed_at, audits.ticket_closed_at),
+                    posted_link = COALESCE(excluded.posted_link, audits.posted_link),
                     audited_at = excluded.audited_at
                 """,
                 (
@@ -456,6 +582,8 @@ class AuditStore:
                     int(latency_ms),
                     model_used,
                     str(json_path),
+                    ticket_closed_at,
+                    posted_link,
                     str(record.get("audit_meta", {}).get("audited_at") or now_iso),
                     now_iso,
                 ),
@@ -2126,6 +2254,410 @@ class AuditStore:
     def delete_meta(self, key: str) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM bot_meta WHERE key = ?", (key,))
+
+    def get_meta_json(self, key: str, default: Any = None) -> Any:
+        raw = self.get_meta(key)
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except Exception:
+            return default
+
+    def set_meta_json(self, key: str, value: Any, *, now: datetime | None = None) -> None:
+        self.set_meta(key, json.dumps(value, separators=(",", ":")), now=now)
+
+    # --- Staff Roster, Message Snapshots, Templates & Weekly Feedback ---
+
+    def _hydrate_staff_row(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            d["aliases"] = json.loads(str(d.get("aliases_json") or "[]"))
+        except Exception:
+            d["aliases"] = []
+        d["active"] = bool(d.get("active", 1))
+        return d
+
+    def upsert_staff_member(
+        self,
+        *,
+        display_name: str,
+        discord_user_id: int | None = None,
+        aliases: list[str] | None = None,
+        role_title: str = "Stocker",
+        active: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        clean_name = display_name.strip()
+        if not clean_name:
+            raise ValueError("display_name is required.")
+        clean_aliases = parse_aliases_csv(",".join(aliases or []))
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+
+        with self._lock, self._connect() as conn:
+            existing = None
+            if discord_user_id is not None:
+                existing = conn.execute(
+                    "SELECT * FROM staff_roster WHERE discord_user_id = ?",
+                    (int(discord_user_id),),
+                ).fetchone()
+            if existing is None:
+                existing = conn.execute(
+                    "SELECT * FROM staff_roster WHERE LOWER(display_name) = LOWER(?)",
+                    (clean_name,),
+                ).fetchone()
+
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE staff_roster
+                    SET discord_user_id = COALESCE(?, discord_user_id),
+                        display_name = ?,
+                        aliases_json = ?,
+                        role_title = ?,
+                        active = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        int(discord_user_id) if discord_user_id is not None else None,
+                        clean_name,
+                        json.dumps(clean_aliases),
+                        (role_title or "Stocker").strip(),
+                        1 if active else 0,
+                        now_iso,
+                        int(existing["id"]),
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM staff_roster WHERE id = ?",
+                    (int(existing["id"]),),
+                ).fetchone()
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO staff_roster (
+                        discord_user_id, display_name, aliases_json,
+                        role_title, active, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(discord_user_id) if discord_user_id is not None else None,
+                        clean_name,
+                        json.dumps(clean_aliases),
+                        (role_title or "Stocker").strip(),
+                        1 if active else 0,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM staff_roster WHERE id = ?",
+                    (int(cur.lastrowid),),
+                ).fetchone()
+
+        return self._hydrate_staff_row(row) or {}
+
+    def update_staff_member(
+        self,
+        staff_id: int,
+        *,
+        display_name: str | None = None,
+        discord_user_id: int | None = None,
+        aliases: list[str] | None = None,
+        role_title: str | None = None,
+        active: bool | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM staff_roster WHERE id = ?",
+                (int(staff_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            new_name = display_name.strip() if display_name is not None and display_name.strip() else str(row["display_name"])
+            new_uid = int(discord_user_id) if discord_user_id is not None else row["discord_user_id"]
+            new_aliases_json = (
+                json.dumps(parse_aliases_csv(",".join(aliases)))
+                if aliases is not None
+                else str(row["aliases_json"])
+            )
+            new_role = role_title.strip() if role_title is not None and role_title.strip() else str(row["role_title"])
+            new_active = (1 if active else 0) if active is not None else int(row["active"])
+            conn.execute(
+                """
+                UPDATE staff_roster
+                SET discord_user_id = ?, display_name = ?, aliases_json = ?,
+                    role_title = ?, active = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_uid, new_name, new_aliases_json, new_role, new_active, now_iso, int(staff_id)),
+            )
+            updated = conn.execute(
+                "SELECT * FROM staff_roster WHERE id = ?",
+                (int(staff_id),),
+            ).fetchone()
+        return self._hydrate_staff_row(updated)
+
+    def remove_staff_member(self, staff_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM staff_roster WHERE id = ?", (int(staff_id),))
+            return cur.rowcount > 0
+
+    def get_staff_member(self, staff_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM staff_roster WHERE id = ?",
+                (int(staff_id),),
+            ).fetchone()
+        return self._hydrate_staff_row(row)
+
+    def list_staff_members(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM staff_roster"
+        if active_only:
+            sql += " WHERE active = 1"
+        sql += " ORDER BY active DESC, LOWER(display_name) ASC"
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql).fetchall()
+        return [h for r in rows if (h := self._hydrate_staff_row(r)) is not None]
+
+    def find_staff_member(self, query: str) -> dict[str, Any] | None:
+        cleaned = (query or "").strip()
+        if not cleaned:
+            return None
+        roster = self.list_staff_members(active_only=False)
+        uid_clean = cleaned.strip("<>@!")
+        if uid_clean.isdigit():
+            uid_int = int(uid_clean)
+            for r in roster:
+                if r.get("discord_user_id") == uid_int or r.get("id") == uid_int:
+                    return r
+        return match_staff_to_roster(cleaned, roster)
+
+    def record_message_snapshot(
+        self,
+        *,
+        week_key: str,
+        staff_key: str,
+        staff_display: str,
+        week_count: int,
+        staff_id: int | None = None,
+        today_count: int | None = None,
+        month_count: int | None = None,
+        total_count: int | None = None,
+        source_message_id: int | None = None,
+        captured_by: int = 0,
+        now: datetime | None = None,
+    ) -> int:
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO staff_message_snapshots (
+                    staff_id, staff_key, staff_display, week_key,
+                    today_count, week_count, month_count, total_count,
+                    source_message_id, captured_by, captured_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(staff_id) if staff_id is not None else None,
+                    normalize_staff_key(staff_key),
+                    staff_display.strip(),
+                    str(week_key).strip(),
+                    int(today_count) if today_count is not None else None,
+                    int(week_count),
+                    int(month_count) if month_count is not None else None,
+                    int(total_count) if total_count is not None else None,
+                    int(source_message_id) if source_message_id is not None else None,
+                    int(captured_by),
+                    now_iso,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_latest_message_snapshot(
+        self,
+        week_key: str,
+        *,
+        staff_id: int | None = None,
+        staff_keys: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            if staff_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT * FROM staff_message_snapshots
+                    WHERE week_key = ? AND staff_id = ?
+                    ORDER BY captured_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (str(week_key).strip(), int(staff_id)),
+                ).fetchone()
+                if row:
+                    return dict(row)
+            norm_keys = [normalize_staff_key(k) for k in (staff_keys or []) if normalize_staff_key(k)]
+            if norm_keys:
+                placeholders = ",".join("?" for _ in norm_keys)
+                row = conn.execute(
+                    f"""
+                    SELECT * FROM staff_message_snapshots
+                    WHERE week_key = ? AND staff_key IN ({placeholders})
+                    ORDER BY captured_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (str(week_key).strip(), *norm_keys),
+                ).fetchone()
+                if row:
+                    return dict(row)
+        return None
+
+    def list_week_message_snapshots(self, week_key: str) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM staff_message_snapshots
+                WHERE week_key = ?
+                ORDER BY captured_at DESC, id DESC
+                """,
+                (str(week_key).strip(),),
+            ).fetchall()
+        seen: set[str] = set()
+        latest: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            dedup_key = f"id:{d['staff_id']}" if d.get("staff_id") is not None else f"key:{d['staff_key']}"
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                latest.append(d)
+        return latest
+
+    def get_audits_in_utc_window(
+        self,
+        start_utc_iso: str,
+        end_utc_iso: str,
+    ) -> list[dict[str, Any]]:
+        """Return audits whose `COALESCE(ticket_closed_at, audited_at)` falls in `[start, end)`."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM audits
+                WHERE COALESCE(ticket_closed_at, audited_at) >= ?
+                  AND COALESCE(ticket_closed_at, audited_at) < ?
+                ORDER BY COALESCE(ticket_closed_at, audited_at) ASC
+                """,
+                (str(start_utc_iso), str(end_utc_iso)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_recent_primary_staff_names(self, limit: int = 25) -> list[str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT staff_json FROM audits
+                ORDER BY COALESCE(ticket_closed_at, audited_at) DESC
+                LIMIT 200
+                """
+            ).fetchall()
+        seen: set[str] = set()
+        out: list[str] = []
+        for r in rows:
+            try:
+                staff_list = json.loads(str(r["staff_json"] or "[]"))
+            except Exception:
+                continue
+            if not staff_list:
+                continue
+            first = staff_list[0]
+            name = str(first.get("username") if isinstance(first, dict) else first).strip()
+            key = normalize_staff_key(name)
+            if name and key not in seen:
+                seen.add(key)
+                out.append(name)
+                if len(out) >= limit:
+                    break
+        return out
+
+    def get_reviewer_template(self, user_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM reviewer_templates WHERE user_id = ?",
+                (int(user_id),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def save_reviewer_template(
+        self,
+        user_id: int,
+        template_text: str,
+        *,
+        sample_source: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO reviewer_templates (user_id, template_text, sample_source, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    template_text = excluded.template_text,
+                    sample_source = excluded.sample_source,
+                    updated_at = excluded.updated_at
+                """,
+                (int(user_id), template_text, sample_source, now_iso),
+            )
+
+    def delete_reviewer_template(self, user_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM reviewer_templates WHERE user_id = ?", (int(user_id),))
+            return cur.rowcount > 0
+
+    def record_feedback_history(
+        self,
+        *,
+        staff_id: int | None,
+        staff_display: str,
+        week_key: str,
+        period_label: str,
+        week_messages: int | None,
+        ticket_count: int,
+        critical_fails: int,
+        minor_fails: int,
+        rendered_text: str,
+        created_by: int,
+        log_message_id: int | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        now_iso = audit_tools.utc_now_iso(_utc_now(now))
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO feedback_history (
+                    staff_id, staff_display, week_key, period_label,
+                    week_messages, ticket_count, critical_fails, minor_fails,
+                    rendered_text, created_by, log_message_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(staff_id) if staff_id is not None else None,
+                    staff_display.strip(),
+                    str(week_key).strip(),
+                    str(period_label).strip(),
+                    int(week_messages) if week_messages is not None else None,
+                    int(ticket_count),
+                    int(critical_fails),
+                    int(minor_fails),
+                    rendered_text,
+                    int(created_by),
+                    int(log_message_id) if log_message_id is not None else None,
+                    now_iso,
+                ),
+            )
+            return int(cur.lastrowid)
 
     def create_backup(
         self,

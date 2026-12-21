@@ -500,3 +500,111 @@ class GeminiAuditor:
                 parsed_obj.selected_name = None
                 parsed_obj.confidence = "LOW"
         return parsed_obj
+
+    async def polish_feedback_comments(
+        self,
+        *,
+        staff_name: str,
+        ticket_count: int,
+        mistake_bullets: list[str],
+        existing_note: str | None = None,
+    ) -> str:
+        """Rewrite raw mistake bullets into polite, natural feedback prose while preserving every URL."""
+        import re as _re
+        from google.genai import types
+
+        bullets_text = "\n".join(mistake_bullets).strip() or "(no mistakes logged)"
+        extra_text = (existing_note or "").strip()
+
+        url_matches = list(dict.fromkeys(_re.findall(r"https?://[^\s)>\]\"']+", bullets_text + "\n" + extra_text)))
+        prompt = (
+            "Rewrite the staff feedback notes below into a warm, direct, constructive Discord comment "
+            "(2 to 4 concise sentences, plain text with markdown links only, no headings, no outer quotes).\n"
+            "Rules:\n"
+            "- Address the staff member naturally in second person ('you').\n"
+            "- Keep every exact markdown giveaway/ticket link like [Giveaway](https://...) VERBATIM — do not drop or modify any URL.\n"
+            "- Do not invent mistakes, scores, or promises not present in the input.\n\n"
+            f"Staff display name: {staff_name}\n"
+            f"Tickets handled this week: {ticket_count}\n"
+            f"Mistakes:\n{bullets_text}\n"
+            f"Additional note:\n{extra_text or '(none)'}"
+        )
+
+        thinking_cfg = None
+        if hasattr(types, "ThinkingConfig"):
+            budget = min(128, max(0, int(self.config.gemini_thinking_budget)))
+            thinking_cfg = types.ThinkingConfig(thinking_budget=budget)
+        gen_kwargs: dict[str, object] = {"temperature": 0.3}
+        if thinking_cfg is not None:
+            gen_kwargs["thinking_config"] = thinking_cfg
+
+        client = self._get_client()
+        await self.rate_limiter.acquire()
+        response = await client.aio.models.generate_content(
+            model=self.config.gemini_model,
+            contents=[prompt],
+            config=types.GenerateContentConfig(**gen_kwargs),
+        )
+        usage = getattr(response, "usage_metadata", None)
+        self.store.record_api_usage(
+            tokens_in=int(getattr(usage, "prompt_token_count", 0) or 0),
+            tokens_out=int(getattr(usage, "candidates_token_count", 0) or 0),
+            requests=1,
+        )
+
+        text = (getattr(response, "text", None) or "").strip()
+        if not text:
+            return "\n".join(mistake_bullets) if mistake_bullets else (extra_text or "Good job!")
+
+        # Guarantee every source URL stays present.
+        missing_urls = [u for u in url_matches if u not in text]
+        if missing_urls:
+            suffix_links = " ".join(f"[Giveaway]({u})" for u in missing_urls)
+            text = f"{text}\nLinks: {suffix_links}"
+        return text
+
+    async def templatize_feedback_example(self, raw_message: str) -> str:
+        """AI fallback to convert an unusual pasted feedback example into `{placeholder}` format."""
+        from google.genai import types
+
+        prompt = (
+            "Convert this example Discord staff feedback message into a reusable template.\n"
+            "Rules:\n"
+            "- Replace ONLY the variable values with these exact placeholders: "
+            "{name}, {mention}, {date_range}, {weekly_giveaway}, {messages}, {messages_score}, "
+            "{tickets}, {tickets_score}, {handling_score}, {participation_score}, {comments}, {next_feedback}.\n"
+            "- Preserve ALL custom Discord emojis (<:name:id>, <a:name:id>), Unicode emojis, markdown headings (#), "
+            "bold (**), arrows (▸, ➡), punctuation, and line breaks VERBATIM.\n"
+            "- Keep '/10' after score placeholders (e.g. {messages_score}/10, {tickets_score}/10, {handling_score}/10, {participation_score}/10).\n"
+            "- Return ONLY the template text, with no code fences or explanation.\n\n"
+            f"Example message:\n{raw_message}"
+        )
+
+        thinking_cfg = None
+        if hasattr(types, "ThinkingConfig"):
+            budget = min(128, max(0, int(self.config.gemini_thinking_budget)))
+            thinking_cfg = types.ThinkingConfig(thinking_budget=budget)
+        gen_kwargs: dict[str, object] = {"temperature": 0.0}
+        if thinking_cfg is not None:
+            gen_kwargs["thinking_config"] = thinking_cfg
+
+        client = self._get_client()
+        await self.rate_limiter.acquire()
+        response = await client.aio.models.generate_content(
+            model=self.config.gemini_model,
+            contents=[prompt],
+            config=types.GenerateContentConfig(**gen_kwargs),
+        )
+        usage = getattr(response, "usage_metadata", None)
+        self.store.record_api_usage(
+            tokens_in=int(getattr(usage, "prompt_token_count", 0) or 0),
+            tokens_out=int(getattr(usage, "candidates_token_count", 0) or 0),
+            requests=1,
+        )
+
+        text = (getattr(response, "text", None) or "").strip()
+        if text.startswith("```") and text.endswith("```"):
+            lines = text.splitlines()
+            if len(lines) >= 2:
+                text = "\n".join(lines[1:-1]).strip()
+        return text or raw_message

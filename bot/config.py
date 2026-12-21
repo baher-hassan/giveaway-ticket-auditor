@@ -89,6 +89,8 @@ class BotConfig:
     queue_concurrency: int = 2
     elvebredd_boundary_ttl_hours: int = 24
     elvebredd_stable_ttl_hours: int = 72
+    feedback_log_channel_id: int = 0
+    feedback_timezone: str = "Africa/Cairo"
 
     @property
     def data_dir(self) -> Path:
@@ -206,6 +208,8 @@ def load_config(
         elvebredd_stable_ttl_hours=max(
             1, _parse_int(os.getenv("ELVEBREDD_STABLE_TTL_HOURS"), 72)
         ),
+        feedback_log_channel_id=_parse_int(os.getenv("FEEDBACK_LOG_CHANNEL_ID"), 0),
+        feedback_timezone=(os.getenv("FEEDBACK_TIMEZONE") or "Africa/Cairo").strip(),
     )
 
     errors: list[str] = []
