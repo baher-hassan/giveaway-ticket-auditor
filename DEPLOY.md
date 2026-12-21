@@ -1,6 +1,6 @@
 # 24/7 Linux VPS Deployment Guide (Docker Compose)
 
-This guide walks through deploying the Stage 2 **Giveaway Ticket Auditor** Discord bot onto any Linux VPS (`amd64` or `arm64` — e.g., Oracle Cloud Always Free ARM, Hetzner Cloud, or DigitalOcean) with Git-based code updates, automated SQLite backups, and zero-downtime Ticket Tool cookie refreshes.
+This guide walks through deploying the Stage 2 **Ennard** Discord bot onto any Linux VPS (`amd64` or `arm64` — e.g., Oracle Cloud Always Free ARM, Hetzner Cloud, or DigitalOcean) with Git-based code updates, automated SQLite backups, and zero-downtime Ticket Tool cookie refreshes.
 
 ---
 
@@ -24,7 +24,7 @@ git status
 # Create your initial commit and push to a PRIVATE GitHub repo
 git add .
 git commit -m "Initial commit: Stage 1 + Stage 2 Discord bot with Docker 24/7 hosting"
-git remote add origin git@github.com:<your-username>/giveaway-ticket-auditor.git
+git remote add origin git@github.com:<your-username>/ennard.git
 git push -u origin main
 ```
 
@@ -61,8 +61,8 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 ```bash
 cd ~
-git clone git@github.com:<your-username>/giveaway-ticket-auditor.git
-cd giveaway-ticket-auditor
+git clone git@github.com:<your-username>/ennard.git
+cd ennard
 ```
 
 *(Tip: use an SSH deploy key or fine-grained GitHub Personal Access Token for read-only pulls on the VPS.)*
@@ -76,7 +76,7 @@ Make sure your local bot is **stopped** first (so two instances don't fight over
 ```powershell
 .\scripts\sync-initial-state.ps1 -VpsHost ubuntu@<VPS_IP>
 # Optional custom SSH key or path:
-# .\scripts\sync-initial-state.ps1 -VpsHost ubuntu@<VPS_IP> -KeyPath ~\.ssh\my_key -RemoteDir ~/giveaway-ticket-auditor
+# .\scripts\sync-initial-state.ps1 -VpsHost ubuntu@<VPS_IP> -KeyPath ~\.ssh\my_key -RemoteDir ~/ennard
 ```
 
 This checkpoints local SQLite WAL, copies `.env`, `secrets/tickettool-auth.json`, `data/`, `audits/*.json`, and `reports/*.md`, and locks down `chmod 600` permissions on the VPS.
@@ -86,7 +86,7 @@ This checkpoints local SQLite WAL, copies `.env`, `secrets/tickettool-auth.json`
 ## 5. Build and Start the 24/7 Bot on the VPS
 
 ```bash
-cd ~/giveaway-ticket-auditor
+cd ~/ennard
 docker compose up -d --build
 ```
 
@@ -100,7 +100,7 @@ docker compose logs -f --tail=100
 In Discord, run `/auth-status` to verify:
 - Ticket Tool cookies show `✅ Present` with expiry countdown
 - Total audited tickets match your migrated audits
-- Daily backup date is recorded (auto-created in `~/giveaway-ticket-auditor/backups/`)
+- Daily backup date is recorded (auto-created in `~/ennard/backups/`)
 
 ---
 
@@ -111,7 +111,7 @@ In Discord, run `/auth-status` to verify:
 Because live runtime data (`data/`, `audits/`, `reports/`, `backups/`, `secrets/`) is gitignored and bind-mounted, updates are always conflict-free:
 
 ```bash
-cd ~/giveaway-ticket-auditor
+cd ~/ennard
 git pull
 docker compose up -d --build
 ```
@@ -134,10 +134,10 @@ From your local Windows PC, run:
 
 ### Restoring a Daily SQLite Backup
 
-Backups are created automatically once per UTC day in `~/giveaway-ticket-auditor/backups/auditor-YYYY-MM-DD.db` (7-day rolling retention):
+Backups are created automatically once per UTC day in `~/ennard/backups/auditor-YYYY-MM-DD.db` (7-day rolling retention):
 
 ```bash
-cd ~/giveaway-ticket-auditor
+cd ~/ennard
 docker compose down
 cp backups/auditor-2026-12-19.db data/auditor.db
 rm -f data/auditor.db-wal data/auditor.db-shm
@@ -154,7 +154,7 @@ Because Elvebredd blocks headless VPS browsers via Cloudflare, connect **Firefox
    ```bash
    python3 -c "import secrets; print(secrets.token_urlsafe(32))"
    ```
-   Add to `~/giveaway-ticket-auditor/.env`:
+   Add to `~/ennard/.env`:
    ```env
    PRICE_BRIDGE_ENABLED=true
    PRICE_BRIDGE_BIND_IP=<your-vps-tailscale-ip>

@@ -1,4 +1,4 @@
-"""Configuration loader for the Giveaway Ticket Auditor Discord bot."""
+"""Configuration loader for the Ennard Discord bot."""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ class BotConfig:
     playwright_timezone_id: str | None = None
     backup_retention_days: int = 7
     cookie_expiry_warn_hours: float = 48.0
-    healthcheck_file: Path = Path(tempfile.gettempdir()) / "giveaway-auditor-heartbeat"
+    healthcheck_file: Path = Path(tempfile.gettempdir()) / "ennard-heartbeat"
     force_sync_commands: bool = False
     price_bridge_enabled: bool = False
     price_bridge_host: str = "127.0.0.1"
@@ -145,7 +145,7 @@ def load_config(
     healthcheck_path = (
         _resolve_path(hc_raw, "", root)
         if hc_raw
-        else Path(tempfile.gettempdir()) / "giveaway-auditor-heartbeat"
+        else Path(tempfile.gettempdir()) / "ennard-heartbeat"
     )
 
     cfg = BotConfig(

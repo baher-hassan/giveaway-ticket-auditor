@@ -1,4 +1,4 @@
-# Giveaway Ticket Auditor
+# Ennard
 
 Automated local auditor for closed Roblox *Adopt Me!* giveaway and drop support tickets (`tickettool.xyz`) with live **Elvebredd** Shark/Frost value verification.
 
@@ -10,7 +10,7 @@ Automated local auditor for closed Roblox *Adopt Me!* giveaway and drop support 
 ## Workspace Layout
 
 ```text
-giveaway-ticket-auditor/
+ennard/
 ├── .agents/skills/audit-tickets/SKILL.md   # Stage 1 Antigravity runbook
 ├── bot/                                    # Stage 2 Discord bot + Playwright + Gemini Flash
 │   ├── __main__.py                         # Entry point (`py -m bot`)
@@ -58,7 +58,7 @@ giveaway-ticket-auditor/
 
 ## Quick Start (Stage 1 — Antigravity)
 
-1. Open `c:\Projects\giveaway-ticket-auditor` as your workspace folder in Antigravity so `.agents/skills/audit-tickets/SKILL.md` is auto-discovered.
+1. Open `c:\Projects\ennard` as your workspace folder in Antigravity so `.agents/skills/audit-tickets/SKILL.md` is auto-discovered.
 2. Provide Ticket Tool transcript URLs either:
    - Directly in chat (e.g., *"Audit these tickets: https://tickettool.xyz/transcript/v1/..."*), or
    - Added one per line to `queue.txt` (then say *"Audit `queue.txt`"*).

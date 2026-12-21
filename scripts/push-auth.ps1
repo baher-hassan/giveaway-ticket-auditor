@@ -18,7 +18,7 @@
 param(
     [string]$VpsHost = "ubuntu@79.72.15.228",
 
-    [string]$RemoteDir = "~/giveaway-ticket-auditor",
+    [string]$RemoteDir = "~/ennard",
 
     [string]$KeyPath = "",
 

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://local.giveaway-ticket-auditor/schemas/audit-schema.json",
+  "$id": "https://local.ennard/schemas/audit-schema.json",
   "title": "TicketAuditRecord",
   "type": "object",
   "additionalProperties": false,

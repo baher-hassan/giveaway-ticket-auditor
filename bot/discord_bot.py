@@ -510,7 +510,7 @@ class TicketAuditorBot(discord.Client):
         self._auth_alert_sent: bool = False
         self._restart_announced: bool = False
         self._last_seen_auth_mtime: float | None = self._read_auth_mtime()
-        self._temp_dir = Path(tempfile.gettempdir()) / "giveaway_ticket_auditor_html"
+        self._temp_dir = Path(tempfile.gettempdir()) / "ennard_html"
         self._temp_dir.mkdir(parents=True, exist_ok=True)
 
         self._register_commands()
@@ -1575,7 +1575,7 @@ class TicketAuditorBot(discord.Client):
             q_counts = stats["queue_counts"]
 
             embed = discord.Embed(
-                title="Giveaway Auditor — Status & Quota",
+                title="Ennard — Status & Quota",
                 color=(
                     0x2ECC71
                     if auth_info.get("exists") and not auth_info.get("is_expired")

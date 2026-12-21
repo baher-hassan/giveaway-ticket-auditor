@@ -45,6 +45,6 @@ RUN mkdir -p /app/data /app/audits /app/reports /app/secrets /app/backups \
 USER botuser
 
 HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
-    CMD python -c "import os, pathlib, sys, time; p = pathlib.Path(os.getenv('HEALTHCHECK_FILE', '/tmp/giveaway-auditor-heartbeat')); sys.exit(0 if p.exists() and (time.time() - float(p.read_text().strip())) < 120 else 1)"
+    CMD python -c "import os, pathlib, sys, time; p = pathlib.Path(os.getenv('HEALTHCHECK_FILE', '/tmp/ennard-heartbeat')); sys.exit(0 if p.exists() and (time.time() - float(p.read_text().strip())) < 120 else 1)"
 
 CMD ["python", "-m", "bot"]

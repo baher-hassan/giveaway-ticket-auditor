@@ -2356,7 +2356,7 @@ def _load_json_input(input_arg: str) -> Any:
 
 
 def _build_cli() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Giveaway Ticket Auditor helper CLI")
+    parser = argparse.ArgumentParser(description="Ennard helper CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_parse = sub.add_parser("parse-queue", help="Parse and deduplicate Ticket Tool URLs")

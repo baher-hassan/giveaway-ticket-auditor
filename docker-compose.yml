@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: giveaway-ticket-auditor
+    container_name: ennard
     # Match host user UID/GID (Oracle Cloud Ubuntu uses 1001:1001; set APP_UID/APP_GID in .env if different)
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     restart: unless-stopped
@@ -22,7 +22,7 @@ services:
       - TZ=UTC
       - PLAYWRIGHT_TIMEZONE_ID=UTC
       - LOCAL_TIMEZONE_OFFSET_HOURS=0
-      - HEALTHCHECK_FILE=/tmp/giveaway-auditor-heartbeat
+      - HEALTHCHECK_FILE=/tmp/ennard-heartbeat
       - PRICE_BRIDGE_HOST=0.0.0.0
     # Bound strictly to private interface (set PRICE_BRIDGE_BIND_IP=<tailscale-ip> for hands-free Firefox sync; default loopback)
     ports:

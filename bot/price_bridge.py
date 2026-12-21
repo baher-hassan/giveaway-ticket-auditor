@@ -563,7 +563,7 @@ class PriceBridgeServer:
         return resp
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "service": "giveaway-auditor-price-bridge"})
+        return web.json_response({"ok": True, "service": "ennard-price-bridge"})
 
     async def _handle_status(self, _request: web.Request) -> web.Response:
         return web.json_response({"ok": True, **self.get_status_dict()})
