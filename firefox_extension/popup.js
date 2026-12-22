@@ -1,5 +1,6 @@
 const els = {
   statusBadge: document.getElementById("statusBadge"),
+  statusLabel: document.getElementById("statusLabel"),
   permBanner: document.getElementById("permBanner"),
   grantPermBtn: document.getElementById("grantPermBtn"),
   tabState: document.getElementById("tabState"),
@@ -10,7 +11,10 @@ const els = {
   toggleTokenVis: document.getElementById("toggleTokenVis"),
   autoCloseTab: document.getElementById("autoCloseTab"),
   saveBtn: document.getElementById("saveBtn"),
+  saveLabel: document.getElementById("saveLabel"),
   pauseBtn: document.getElementById("pauseBtn"),
+  pauseIcon: document.getElementById("pauseIcon"),
+  pauseLabel: document.getElementById("pauseLabel"),
   openCalcBtn: document.getElementById("openCalcBtn"),
   syncCatalogBtn: document.getElementById("syncCatalogBtn"),
   selfTestBtn: document.getElementById("selfTestBtn"),
@@ -25,22 +29,46 @@ function setFeedback(text, kind = "") {
   els.feedback.className = `feedback ${kind}`.trim();
 }
 
+function setPauseIcon(paused) {
+  if (!els.pauseIcon) return;
+  if (paused) {
+    els.pauseIcon.innerHTML = '<path d="M7 5.5 14.5 10 7 14.5Z" />';
+  } else {
+    els.pauseIcon.innerHTML = '<path d="M7.5 5.5v9" /><path d="M12.5 5.5v9" />';
+  }
+}
+
 function renderState(state = {}, paused = false) {
-  els.pauseBtn.textContent = paused ? "Resume" : "Pause";
-  els.tabState.textContent = state.tabOpen ? "Active" : "Idle (0 RAM)";
+  if (els.pauseLabel) {
+    els.pauseLabel.textContent = paused ? "Resume" : "Pause";
+  } else {
+    els.pauseBtn.textContent = paused ? "Resume" : "Pause";
+  }
+  setPauseIcon(paused);
+
+  els.tabState.textContent = state.tabOpen ? "Active" : "Idle";
+  els.tabState.title = state.tabOpen
+    ? "Background calculator tab is currently open"
+    : "Background calculator tab is closed (0 RAM)";
   els.pendingCount.textContent = String(Number(state.pendingCount || 0));
   els.pausedJobs.textContent = String(Number(state.pricePendingJobs || 0));
 
+  let label = "Offline";
+  let badgeClass = "badge offline";
   if (paused) {
-    els.statusBadge.textContent = "Paused";
-    els.statusBadge.className = "badge paused";
+    label = "Paused";
+    badgeClass = "badge paused";
   } else if (state.connected) {
-    els.statusBadge.textContent = "WS Ready";
-    els.statusBadge.className = "badge ready";
-  } else {
-    els.statusBadge.textContent = "Offline";
-    els.statusBadge.className = "badge offline";
+    label = "WS Ready";
+    badgeClass = "badge ready";
   }
+
+  if (els.statusLabel) {
+    els.statusLabel.textContent = label;
+  } else {
+    els.statusBadge.textContent = label;
+  }
+  els.statusBadge.className = badgeClass;
 }
 
 function renderLog(entries = []) {
@@ -48,7 +76,7 @@ function renderLog(entries = []) {
   if (!entries.length) {
     const li = document.createElement("li");
     li.className = "empty";
-    li.textContent = "No lookups yet.";
+    li.textContent = "No lookups yet. Run Test Frost or Sync All to verify.";
     els.logList.appendChild(li);
     return;
   }
@@ -77,7 +105,7 @@ function renderLog(entries = []) {
       if (matchedSuffix) valSpan.title = `Matched:${matchedSuffix}`;
     } else if (item.status === "ambiguous") {
       valSpan.className = "log-val";
-      valSpan.textContent = "Disambiguating...";
+      valSpan.textContent = "Disambiguating…";
       valSpan.title = "Sent top Elvebredd candidates to VPS Gemini for context match";
     } else {
       valSpan.className = "log-err";
@@ -172,7 +200,7 @@ els.grantPermBtn.addEventListener("click", async () => {
     const granted = await browser.permissions.request({ origins });
     if (granted) {
       els.permBanner.classList.add("hidden");
-      setFeedback("Permissions granted!", "ok");
+      setFeedback("Permissions granted.", "ok");
     }
   } catch (err) {
     setFeedback(err instanceof Error ? err.message : String(err), "err");
@@ -181,8 +209,14 @@ els.grantPermBtn.addEventListener("click", async () => {
 
 els.toggleTokenVis.addEventListener("click", () => {
   const showing = els.token.type === "text";
-  els.token.type = showing ? "password" : "text";
-  els.toggleTokenVis.textContent = showing ? "Show" : "Hide";
+  const nextShowing = !showing;
+  els.token.type = nextShowing ? "text" : "password";
+  els.toggleTokenVis.textContent = nextShowing ? "Hide" : "Show";
+  els.toggleTokenVis.setAttribute("aria-pressed", String(nextShowing));
+  els.toggleTokenVis.setAttribute(
+    "aria-label",
+    nextShowing ? "Hide bearer token" : "Show bearer token"
+  );
 });
 
 els.saveBtn.addEventListener("click", async () => {
@@ -193,7 +227,7 @@ els.saveBtn.addEventListener("click", async () => {
     return;
   }
   els.saveBtn.disabled = true;
-  setFeedback("Connecting WebSocket...");
+  setFeedback("Connecting WebSocket…");
   try {
     const resp = await browser.runtime.sendMessage({
       type: "SAVE_SETTINGS",
@@ -204,9 +238,9 @@ els.saveBtn.addEventListener("click", async () => {
     const st = (resp && resp.state) || {};
     renderState(st, Boolean(st.paused));
     if (st.connected) {
-      setFeedback("Connected! Background auto-tab is ready.", "ok");
+      setFeedback("Connected. Background auto-tab is ready.", "ok");
     } else {
-      setFeedback(st.error || "Could not connect to VPS bridge.", "err");
+      setFeedback(st.error || "Could not connect to VPS bridge. Check URL and token.", "err");
     }
   } catch (err) {
     setFeedback(err instanceof Error ? err.message : String(err), "err");
@@ -228,7 +262,7 @@ els.openCalcBtn.addEventListener("click", () => {
 
 els.syncCatalogBtn.addEventListener("click", async () => {
   els.syncCatalogBtn.disabled = true;
-  setFeedback("Reading full Elvebredd catalog from IndexedDB...");
+  setFeedback("Reading full Elvebredd catalog from IndexedDB…");
   try {
     const resp = await browser.runtime.sendMessage({ type: "SYNC_CATALOG" });
     const stored = await browser.storage.local.get(["recentLog", "runtimeState"]);
@@ -237,9 +271,9 @@ els.syncCatalogBtn.addEventListener("click", async () => {
       const ver = resp.version ? `v${resp.version}` : "latest";
       const items = Number(resp.items_received || 0).toLocaleString();
       const vals = Number(resp.entries_upserted || 0).toLocaleString();
-      setFeedback(`Synced ${ver}: ${items} items (${vals} values)!`, "ok");
+      setFeedback(`Synced ${ver}: ${items} items (${vals} values).`, "ok");
     } else {
-      setFeedback((resp && resp.error) || "Catalog sync failed.", "err");
+      setFeedback((resp && resp.error) || "Catalog sync failed. Try opening Elvebredd first.", "err");
     }
   } catch (err) {
     setFeedback(err instanceof Error ? err.message : String(err), "err");
@@ -250,7 +284,7 @@ els.syncCatalogBtn.addEventListener("click", async () => {
 
 els.checkNowBtn.addEventListener("click", async () => {
   els.checkNowBtn.disabled = true;
-  setFeedback("Syncing with VPS...");
+  setFeedback("Syncing with VPS…");
   try {
     const resp = await browser.runtime.sendMessage({ type: "CHECK_NOW" });
     const st = (resp && resp.state) || {};
@@ -258,7 +292,7 @@ els.checkNowBtn.addEventListener("click", async () => {
     const stored = await browser.storage.local.get("recentLog");
     renderLog(Array.isArray(stored.recentLog) ? stored.recentLog : []);
     setFeedback(
-      st.connected ? `Synced (${st.pendingCount || 0} pending pets).` : st.error || "Bridge offline.",
+      st.connected ? `Synced (${st.pendingCount || 0} pending pets).` : st.error || "Bridge offline. Check your connection and try again.",
       st.connected ? "ok" : "err"
     );
   } finally {
@@ -268,15 +302,15 @@ els.checkNowBtn.addEventListener("click", async () => {
 
 els.selfTestBtn.addEventListener("click", async () => {
   els.selfTestBtn.disabled = true;
-  setFeedback("Running Frost Dragon (Normal FR) in background tab...");
+  setFeedback("Running Frost Dragon (Normal FR) in background tab…");
   try {
     const resp = await browser.runtime.sendMessage({ type: "RUN_SELF_TEST" });
     const stored = await browser.storage.local.get("recentLog");
     renderLog(Array.isArray(stored.recentLog) ? stored.recentLog : []);
     if (resp && resp.ok && resp.result) {
-      setFeedback(`Passed! Frost Dragon FR = ${resp.result.shark_value} Shark (auto-closes in 45s)`, "ok");
+      setFeedback(`Passed: Frost Dragon FR = ${resp.result.shark_value} Shark (auto-closes in 45s).`, "ok");
     } else {
-      setFeedback((resp && resp.error) || "Self-test failed.", "err");
+      setFeedback((resp && resp.error) || "Self-test failed. Check host permissions and try again.", "err");
     }
   } catch (err) {
     setFeedback(err instanceof Error ? err.message : String(err), "err");
