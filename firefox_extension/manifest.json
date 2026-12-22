@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Elvebredd Price Bridge (Ennard)",
-  "version": "2.3.1",
+  "version": "2.4.0",
   "description": "Resolves Adopt Me Shark values on demand in a background Elvebredd calculator tab over WebSocket for the Ennard Discord bot.",
   "browser_specific_settings": {
     "gecko": {

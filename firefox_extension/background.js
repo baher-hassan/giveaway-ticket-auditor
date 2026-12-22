@@ -3,9 +3,9 @@ const CALCULATOR_URL_PATTERN = "https://elvebredd.com/adopt-me-calculator*";
 const WATCHDOG_ALARM = "elvebredd-ws-watchdog";
 const CLOSE_TAB_ALARM = "elvebredd-close-managed-tab";
 const CLOSE_TAB_IDLE_MINUTES = 0.75; // ~45 seconds idle before auto-closing background tab
-const CATALOG_VERSION_CHECK_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+const CATALOG_VERSION_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const CATALOG_VERSION_URL = "https://elvebredd.com/api/pets/get-version";
-const EXT_VERSION = "2.3.1";
+const EXT_VERSION = "2.4.0";
 const MAX_BATCH_SIZE = 8;
 const BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
 
@@ -118,6 +118,30 @@ async function getSettings() {
 async function getRuntimeState() {
   const stored = await browser.storage.local.get("runtimeState");
   return stored.runtimeState || {};
+}
+
+async function getLastVersionCheckAt() {
+  if (lastVersionCheckAt > 0) return lastVersionCheckAt;
+  try {
+    const stored = await browser.storage.local.get("lastVersionCheckAt");
+    const ts = Number(stored.lastVersionCheckAt || 0);
+    if (Number.isFinite(ts) && ts > 0) {
+      lastVersionCheckAt = ts;
+    }
+  } catch (_) {}
+  return lastVersionCheckAt;
+}
+
+async function setLastVersionCheckAt(ts = Date.now()) {
+  lastVersionCheckAt = ts;
+  try {
+    await browser.storage.local.set({ lastVersionCheckAt: ts });
+  } catch (_) {}
+}
+
+async function shouldCheckCatalogVersion(now = Date.now()) {
+  const last = await getLastVersionCheckAt();
+  return now - last >= CATALOG_VERSION_CHECK_INTERVAL_MS;
 }
 
 async function saveRuntimeState(patch) {
@@ -458,7 +482,7 @@ async function connectWebSocket({ force = false } = {}) {
           });
           if (msg.type === "hello") {
             const cur = await getSettings();
-            if (!cur.paused) {
+            if (!cur.paused && (await shouldCheckCatalogVersion())) {
               syncCatalogToServer({ force: false }).catch(() => {});
             }
           }
@@ -649,7 +673,9 @@ async function syncCatalogToServer({ force = false, tabId = null, knownVersion =
   // Fast 3-byte version check before touching any tab
   const liveVersion = knownVersion ? String(knownVersion) : await fetchLiveCatalogVersion();
   if (!force) {
-    lastVersionCheckAt = Date.now();
+    if (!knownVersion) {
+      await setLastVersionCheckAt();
+    }
     if (liveVersion && lastServerCatalogVersion && liveVersion === String(lastServerCatalogVersion)) {
       sendWsJson({
         type: "catalog_verified",
@@ -738,7 +764,7 @@ async function syncCatalogToServer({ force = false, tabId = null, knownVersion =
 
     const syncedVersion = syncResp.version ? String(syncResp.version) : catalogResp.version;
     lastServerCatalogVersion = syncedVersion;
-    lastVersionCheckAt = Date.now();
+    await setLastVersionCheckAt();
 
     await saveRuntimeState({
       connected: true,
@@ -841,7 +867,7 @@ browser.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === WATCHDOG_ALARM) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       sendWsJson({ type: "ping" });
-      if (Date.now() - lastVersionCheckAt >= CATALOG_VERSION_CHECK_INTERVAL_MS) {
+      if (await shouldCheckCatalogVersion()) {
         syncCatalogToServer({ force: false }).catch(() => {});
       }
     } else {
